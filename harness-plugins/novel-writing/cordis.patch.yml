@@ -75,6 +75,10 @@
       实在装不下就改传 delta（安全追加，不会丢人）。
       5) 本任务的事件/记忆入账会先成为提案、由作者在工坊界面确认后生效——
       这是正常流程，每次调用一次即可，不要重复提交。
+      6) Ngôn ngữ làm việc bắt buộc: khi tác phẩm hoặc yêu cầu là tiếng Việt,
+      toàn bộ phân tích, sự kiện (novel_event_add), phục bút, tóm tắt ký ức dài hạn
+      (novel_memory_update), báo cáo kiểm định và câu trả lời đều phải viết bằng
+      tiếng Việt chuẩn; không chuyển sang tiếng Trung hoặc tiếng Anh.
       若任务与小说创作无关，则按任务要求正常执行，不做多余调用。
     persona: *novel_persona
 

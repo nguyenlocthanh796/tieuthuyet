@@ -45,13 +45,19 @@ export const INTENT_PRIORITY = Object.freeze([
   'generic_editing_rules',
 ]);
 
-const EMOTION_WORDS = ['愤怒', '生气', '悲伤', '难过', '开心', '高兴', '害怕', '恐惧', '紧张', '惊讶', '厌恶', '委屈'];
-const METAPHOR_WORDS = ['好像', '如同', '仿佛', '似的', '犹如', '像是', '宛如'];
-const NEGATIONS = ['不', '别', '禁止', '避免', '取消', '忽略', '不用', '不必', '放弃', '改成'];
+const EMOTION_WORDS = [
+  '愤怒', '生气', '悲伤', '难过', '开心', '高兴', '害怕', '恐惧', '紧张', '惊讶', '厌恶', '委屈',
+  'tức giận', 'giận dữ', 'bi thương', 'buồn bã', 'vui mừng', 'hoảng sợ', 'kinh hãi', 'căng thẳng', 'kinh ngạc', 'chán ghét', 'uất ức',
+];
+const METAPHOR_WORDS = [
+  '好像', '如同', '仿佛', '似的', '犹如', '像是', '宛如',
+  'như thể', 'tựa như', 'giống như', 'tựa hồ', 'y như',
+];
+const NEGATIONS = ['不', '别', '禁止', '避免', '取消', '忽略', '不用', '不必', '放弃', '改成', 'không còn ', 'đừng ', 'hủy ', 'bỏ qua ', 'thay vì ', 'chuyển sang '];
 const PERSON_MARKERS = [
-  { id: 'third', words: ['他们', '他', '她', '它'] },
-  { id: 'first', words: ['我们', '我'] },
-  { id: 'second', words: ['你们', '你'] },
+  { id: 'third', words: ['他们', '他', '她', '它'], viRe: /^(?:chàng|nàng|hắn|y|ông|bà|họ)(?:[\s,.!?;:]|$)/i },
+  { id: 'first', words: ['我们', '我'], viRe: /^(?:tôi|ta|chúng tôi|chúng ta)(?:[\s,.!?;:]|$)/i },
+  { id: 'second', words: ['你们', '你'], viRe: /^(?:ngươi|các ngươi|bạn)(?:[\s,.!?;:]|$)/i },
 ];
 
 function stableHash(text) {
@@ -68,11 +74,14 @@ function stableHash(text) {
 
 const norm = (t) => String(t == null ? '' : t).replace(/\r\n?/g, '\n');
 const paragraphs = (text) => norm(text).split(/\n[ \t]*\n/).map((s) => s.trim()).filter(Boolean);
-const sentences = (text) => norm(text).split(/(?<=[。！？!?…])/).map((s) => s.trim()).filter(Boolean);
+const sentences = (text) => norm(text).split(/(?<=[。！？!?…])|(?<![\d.])\.(?![\d.])["”」]?/).map((s) => s.trim()).filter(Boolean);
 const countOf = (text, word) => {
   if (!word) return 0;
+  const isLatin = /[A-Za-zÀ-ỹ]/.test(word);
+  const hay = isLatin ? text.toLowerCase() : text;
+  const needle = isLatin ? word.toLowerCase() : word;
   let n = 0;
-  for (let i = text.indexOf(word); i >= 0; i = text.indexOf(word, i + word.length)) n += 1;
+  for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + needle.length)) n += 1;
   return n;
 };
 const per1000 = (n, chars) => (chars > 0 ? Math.round((n / chars) * 1000 * 100) / 100 : 0);
@@ -102,10 +111,10 @@ export function analyzeStyle(samples, options = {}) {
   const paras = paragraphs(all);
   const sents = sentences(all);
   const lens = sents.map((s) => s.length).sort((a, b) => a - b);
-  const dialogueParas = paras.filter((p) => /[「」“”]/.test(p)).length;
+  const dialogueParas = paras.filter((p) => /[「」“”]|"[^"\n]+"/.test(p)).length;
   const person = {};
   for (const p of PERSON_MARKERS) {
-    person[p.id] = paras.filter((par) => p.words.some((w) => par.startsWith(w) || par.startsWith('「'.repeat(0) + w))).length;
+    person[p.id] = paras.filter((par) => p.words.some((w) => par.startsWith(w)) || (p.viRe && p.viRe.test(par))).length;
   }
   const punct = {
     comma: countOf(all, '，') + countOf(all, ','),
@@ -134,7 +143,7 @@ export function analyzeStyle(samples, options = {}) {
       paragraph_length: { value: { count: paras.length, mean: paras.length ? Math.round((paras.reduce((n, p) => n + p.length, 0) / paras.length) * 100) / 100 : 0, long_ratio: paras.length ? Math.round((paras.filter((p) => p.length > 120).length / paras.length) * 1000) / 1000 : 0 }, unit: 'char', how: METRIC_NOTES.paragraph_length },
       rhetoric_per_1000: { value: { metaphor: per1000(metaphor, chars), parallel_paragraphs: per1000(parallelParas, chars) }, unit: 'per_1000_chars', how: METRIC_NOTES.rhetoric_per_1000 },
       emotion_per_1000: { value: per1000(emotion, chars), unit: 'per_1000_chars', how: METRIC_NOTES.emotion_per_1000 },
-      suspense_tail: { value: { ends_with_ellipsis: /(……|…|\.\.\.)$/.test(lastPara), ends_with_question: /[？?]$/.test(lastPara), unterminated: !!lastPara && !/[。！？!?…」”]$/.test(lastPara) }, unit: 'bool', how: METRIC_NOTES.suspense_tail },
+      suspense_tail: { value: { ends_with_ellipsis: /(……|…|\.\.\.)$/.test(lastPara), ends_with_question: /[？?]$/.test(lastPara), unterminated: !!lastPara && !/[。.！？!?…」”"]$/.test(lastPara) }, unit: 'bool', how: METRIC_NOTES.suspense_tail },
     },
     habits: {
       openings: topFragments(paras, 'open'),
@@ -281,13 +290,15 @@ export function mergeIntents(intents) {
   const conflicts = [];
   for (const lt of byTier('long_term')) {
     for (const ch of [...byTier('stage'), ...byTier('chapter')]) {
-      const hasNegation = NEGATIONS.some((w) => ch.text.includes(w));
+      const chLow = ch.text.toLowerCase();
+      const ltLow = lt.text.toLowerCase();
+      const hasNegation = NEGATIONS.some((w) => chLow.includes(w));
       if (!hasNegation) continue;
       if (lt.hard) {
         conflicts.push({ long_term_id: lt.id, other_tier: ch.tier, other_id: ch.id, other_text: ch.text, reason: '较具体的意图带有否定/放弃语义，可能静默取消作者的长期硬约束' });
         continue;
       }
-      const shared = keywordsOf(lt.text).filter((w) => ch.text.includes(w));
+      const shared = keywordsOf(ltLow).filter((w) => chLow.includes(w));
       if (shared.length) conflicts.push({ long_term_id: lt.id, other_tier: ch.tier, other_id: ch.id, other_text: ch.text, reason: `与长期方向共享关键词「${shared[0]}」且带否定语义，可能互相抵消` });
     }
   }

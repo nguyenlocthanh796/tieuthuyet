@@ -108,7 +108,8 @@ import { editDistance } from './ai/edit-distance.mjs';
 // 检查项与阈值立场写在 ai/continuity-guard.mjs 的文件头；这里只做接线与存储。
 import { findingKey } from './ai/continuity-guard.mjs';
 import { computeContinuityGuard, CONTINUITY_EXEMPTIONS_PREFIX, CONTINUITY_THRESHOLDS_PREFIX } from './ai/continuity-guard-source.mjs';
-import { MODELS, EFFORTS, resolveModel, normalizeModel, normalizeEffort, effortForTier, LONG_AI_TIMEOUT_MS, policySnapshot } from './ai/policy.mjs';
+import { syncNamUyen, lintNamUyen, findNamUyenWork, DEFAULT_SOURCE_ROOT } from './namuyen-bridge.mjs';
+import { MODELS, KNOWN_DEEPSEEK_MODELS, EFFORTS, resolveModel, normalizeModel, normalizeEffort, effortForTier, LONG_AI_TIMEOUT_MS, policySnapshot } from './ai/policy.mjs';
 import { writingPolicyPayload } from './ai/writing/compile.mjs';
 // 审稿契约 v3（review.v3）：issue/finding 的**唯一稳定身份**。服务端与浏览器加载同一份实现
 // （浏览器侧是 /review-contract.js 别名到本文件；见 serveStatic 的 REVIEW_CONTRACT_ALIAS）。
@@ -1082,6 +1083,9 @@ search = traceFn('search（关键词检索）', search, { kind: 'db', slowMs: 20
 // ---------- AI ----------
 function chatCompletionsUrl(baseUrl) {
   let base = String(baseUrl || 'https://api.deepseek.com').trim().replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(base)) return base;
+  // 第三方兼容网关显式带有 /v1 前缀时直接保留，避免先打错路径 /chat/completions 记一条 404 错误追踪后再回退。
+  if (!isDeepSeekEndpoint(base) && /\/v1$/i.test(base)) return `${base}/chat/completions`;
   // 归一化：剥离可能存在的 /v1 与 /chat/completions 尾缀，再统一加回，保证拼接幂等，
   // 避免「base 以 /chat/completions 结尾时回退得到 .../chat/completions/v1/chat/completions」这类畸形地址。
   base = base.replace(/(\/v1)?\/chat\/completions$/i, '').replace(/\/v1$/i, '');
@@ -1104,6 +1108,20 @@ function isDeepSeekEndpoint(baseUrl) {
   } catch (_) {
     return false;
   }
+}
+
+// 已保存的自定义非 DeepSeek 网关配置带有非 DeepSeek 模型（如本地代理网关模型）时，
+// 忽略前端策略档自动透传的默认 deepseek-* 模型名，保留配置自身的模型；显式指定其它第三方模型仍放行。
+function resolveConfigModel(config, requestedModel) {
+  if (!requestedModel) return config.model;
+  const normalized = normalizeModel(requestedModel);
+  const cfgModel = String(config?.model || '').trim();
+  const isCustomGatewayModel = Boolean(config?.id) && !isDeepSeekEndpoint(config.base_url)
+    && Boolean(cfgModel) && !KNOWN_DEEPSEEK_MODELS.includes(cfgModel.toLowerCase());
+  if (isCustomGatewayModel && KNOWN_DEEPSEEK_MODELS.includes(String(normalized).toLowerCase())) {
+    return config.model;
+  }
+  return normalized;
 }
 
 // 把归一化后的强度翻译成 OpenAI 格式请求体。注意设置层与线上格式取值不同：
@@ -1493,7 +1511,7 @@ async function callAIStream(config, messages, options = {}, onDelta) {
 async function handleAIWriteStream(req, res, body, config) {
   const messages = body.messages;
   if (!Array.isArray(messages) || messages.length === 0) return sendError(res, 400, '缺少 messages');
-  if (body.model) config.model = normalizeModel(body.model);
+  if (body.model) config.model = resolveConfigModel(config, body.model);
   const workId = Number(body.work_id) || null;
   const upstream = new AbortController();
   const onClose = () => upstream.abort();
@@ -2247,18 +2265,44 @@ function ensureMemorySegment(workId, fromChapter, toChapter, summary, sourceChap
 // 仍保留旧 summary 作为完整兼容源；新写入不会再把全部记忆塞进单一 cap。
 function ensureMemorySegmentsFromSummary(workId, summary) {
   const chapters = prepare('SELECT id, position FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(Number(workId));
-  if (!chapters.length || !String(summary || '').trim()) return [];
+  const text = String(summary || '');
+  if (!chapters.length || !text.trim()) return [];
+  const MIN_SEGMENT_CHARS = 600;
+  const rawWindows = [];
+  for (let i = 0; i < chapters.length; i += 10) rawWindows.push(chapters.slice(i, i + 10));
+  const maxSegments = Math.max(1, Math.floor(text.length / MIN_SEGMENT_CHARS));
+  const groupCount = Math.min(rawWindows.length, maxSegments);
+  const perGroup = Math.ceil(rawWindows.length / groupCount);
   const windows = [];
-  for (let i = 0; i < chapters.length; i += 10) windows.push(chapters.slice(i, i + 10));
-  const text = String(summary);
-  const size = Math.max(1, Math.ceil(text.length / windows.length));
-  return windows.map((win, i) => ensureMemorySegment(
-    workId,
-    Number(win[0].position) || i * 10,
-    Number(win[win.length - 1].position) || i * 10 + win.length - 1,
-    text.slice(i * size, i === windows.length - 1 ? undefined : (i + 1) * size),
-    win.map((c) => c.id),
-  )).filter(Boolean);
+  for (let i = 0; i < rawWindows.length; i += perGroup) {
+    windows.push(rawWindows.slice(i, i + perGroup).flat());
+  }
+  // Dọn mảnh vụn cũ (vd bản 64-char trước đây) trước khi ghi phân đoạn mới theo độ dài thật.
+  prepare('DELETE FROM story_memory_segments WHERE work_id = ?').run(Number(workId));
+  let offset = 0;
+  const created = [];
+  for (let i = 0; i < windows.length; i++) {
+    const win = windows[i];
+    let end = text.length;
+    if (i < windows.length - 1) {
+      const target = Math.min(text.length, Math.ceil(((i + 1) * text.length) / windows.length));
+      const nl = text.lastIndexOf('\n', target + 40);
+      const sp = text.lastIndexOf(' ', target + 30);
+      end = nl > offset + 200 ? nl + 1 : (sp > offset + 200 ? sp + 1 : target);
+    }
+    const chunk = text.slice(offset, end).trim();
+    offset = end;
+    if (!chunk) continue;
+    const seg = ensureMemorySegment(
+      workId,
+      Number(win[0].position) ?? i * 10,
+      Number(win[win.length - 1].position) ?? i * 10 + win.length - 1,
+      chunk,
+      win.map((c) => c.id),
+    );
+    if (seg) created.push(seg);
+  }
+  return created;
 }
 
 // 长期记忆超过该字数时标记 needs_compression，提示创作上下文里让 AI 优先压缩。
@@ -2479,12 +2523,63 @@ function countNameHits(name, corpus) {
   return count;
 }
 
+function splitCommaTerms(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return [];
+  if (/[,，、;；]/.test(s)) {
+    return s.split(/[,，、;；]+/).map((x) => x.trim()).filter(Boolean);
+  }
+  // Giữ nguyên cụm tên/từ khóa tiếng Việt hoặc tiếng Anh có dấu cách; chỉ tách khoảng trắng với chuỗi thuần CJK.
+  if (/[a-zA-Z\u00C0-\u1EF9]/.test(s)) return [s];
+  return s.split(/\s+/).map((x) => x.trim()).filter(Boolean);
+}
+
 function namesOfCharacter(c) {
-  return [c.name, ...String(c.aliases || '').split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean)];
+  return [c.name, ...splitCommaTerms(c.aliases)].filter(Boolean);
+}
+
+function isCharacterFutureAtChapter(c, chapterNum) {
+  if (!Number.isFinite(chapterNum) || chapterNum <= 0) return false;
+  const status = String(c?.status || '');
+  const tags = String(c?.tags || '');
+  const identity = String(c?.identity || '');
+  const text = `${status} ${tags} ${identity}`;
+  // Khóa rõ: "CHƯA TRỌNG SINH trong Ch.1–19", "Ch.20+", "chưa sinh ở Ch.1–10"
+  const notYet = /CHƯA\s+TRỌNG\s+SINH\s+trong\s+Ch\.(\d+)[–-](\d+)/i.exec(status);
+  if (notYet && chapterNum <= Number(notYet[2])) return true;
+  if (/chưa\s+sinh/i.test(status) && chapterNum <= 25) return true;
+  const cleanedAnchorText = text.replace(/chưa\s+(?:sinh|trọng\s+sinh|xuất\s+hiện)[^.;)]*/gi, '');
+  const hasCh1Anchor = /\b(?:Ch\.1|KL-1)\b(?!\d)/i.test(cleanedAnchorText);
+  // Nhân vật khai sinh/trị vì từ năm KL-N (loại bỏ hậu tố tuổi kiểu KL-52t)
+  const klToMinCh = (kl) => (kl <= 1 ? 1 : kl === 2 ? 21 : kl <= 22 ? Math.min(260, 20 + (kl - 2) * 15) : 261 + (kl - 23) * 10);
+  const klMarks = [...text.matchAll(/(?:Sinh\s+(?:năm\s+)?|Trị\s+vì\s+|\()KL-(\d+)(?!t)/gi)]
+    .map((m) => Number(m[1]))
+    .filter((n) => Number.isFinite(n) && n >= 2);
+  if (klMarks.length && !hasCh1Anchor) {
+    const earliestKlCh = klToMinCh(Math.min(...klMarks));
+    if (earliestKlCh > chapterNum) return true;
+  }
+  // Nhân vật gắn mốc chương xuất hiện tương lai rõ ràng (vd Ch.20+, Ch.51–75, Ch.261+, Ch.2000)
+  const chMarks = [...text.matchAll(/\bCh\.(\d+)(?:\+|[–-](\d+))?/gi)]
+    .map((m) => Number(m[1]))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (chMarks.length && !hasCh1Anchor) {
+    const earliest = Math.min(...chMarks);
+    if (earliest > chapterNum) return true;
+  }
+  // Khóa theo Kỷ 2..7 nếu hồ sơ không mang dấu Kỷ 1 / KL-1..22 / Ch.1..260
+  const ERA_START = { 2: 261, 3: 541, 4: 851, 5: 1181, 6: 1481, 7: 1751 };
+  const eraMarks = [...text.matchAll(/\bKỷ\s*([2-7])(?![\w])/gi)]
+    .map((m) => ERA_START[Number(m[1])] || 9999);
+  const hasK1Epoch = hasCh1Anchor || /\bCh\.(?:[1-9]\d?|1\d\d|2[0-5]\d|260)\b|\bKL-(?:[2-9]|1\d|2[0-2])(?!t)\b|Kỷ\s*1\b/i.test(cleanedAnchorText);
+  if (eraMarks.length && !hasK1Epoch) {
+    if (Math.min(...eraMarks) > chapterNum) return true;
+  }
+  return false;
 }
 
 // 评分制选择出场角色：返回 { sceneCharacters（按得分降序，含兜底）, scores: Map }。
-// opts：{ plotlineId, corpus, extraTexts, recentSummaries }
+// opts：{ plotlineId, corpus, extraTexts, recentSummaries, chapterNum }
 function selectSceneCharacters(workId, opts = {}) {
   // T5：允许调用方传入「已按游标过滤」的角色行（启用时态引擎时默认只带已登记角色）。
   const all = Array.isArray(opts.characters) ? opts.characters : prepare('SELECT * FROM characters WHERE work_id = ? ORDER BY name ASC').all(workId);
@@ -2492,19 +2587,36 @@ function selectSceneCharacters(workId, opts = {}) {
   const add = (id, pts) => scores.set(id, (scores.get(id) || 0) + pts);
   const hitsOf = (c, text) => namesOfCharacter(c).reduce((sum, nm) => sum + countNameHits(nm, text), 0);
 
-  // 1) 剧情线关联（最强信号）
-  if (opts.plotlineId) {
-    const rows = prepare('SELECT character_id FROM plotline_characters WHERE plotline_id = ? ORDER BY id ASC').all(opts.plotlineId);
-    rows.forEach((r) => add(Number(r.character_id), 100));
-  }
-  // 1b) 作者在「上下文预览」面板手动强制带入的角色（章节级覆盖，最高优先）
-  for (const id of opts.forceIds || []) add(Number(id), 1000);
-
+  const forceSet = new Set((opts.forceIds || []).map((n) => Number(n)));
   const corpus = String(opts.corpus || '').toLowerCase();
   const extraCorpus = String((opts.extraTexts || []).join(' ')).toLowerCase();
   const recentCorpus = String((opts.recentSummaries || []).join(' ')).toLowerCase();
+  const chapterNum = Number(opts.chapterNum);
+  const futureBypassCorpus = String(opts.chapterBodyCorpus !== undefined ? opts.chapterBodyCorpus : corpus)
+    .toLowerCase()
+    .replace(/\bcấm\s+[^\n.;,()]{1,40}/g, ' ');
+  const futureIds = new Set();
+  if (Number.isFinite(chapterNum) && chapterNum > 0) {
+    for (const c of all) {
+      if (!forceSet.has(c.id) && hitsOf(c, futureBypassCorpus) === 0 && isCharacterFutureAtChapter(c, chapterNum)) {
+        futureIds.add(c.id);
+      }
+    }
+  }
+
+  // 1) 剧情线关联（最强信号；不加给尚未出场的未来角色）
+  if (opts.plotlineId) {
+    const rows = prepare('SELECT character_id FROM plotline_characters WHERE plotline_id = ? ORDER BY id ASC').all(opts.plotlineId);
+    rows.forEach((r) => {
+      const cid = Number(r.character_id);
+      if (!futureIds.has(cid)) add(cid, 100);
+    });
+  }
+  // 1b) 作者在「上下文预览」面板手动强制带入的角色（章节级覆盖，最高优先）
+  for (const id of forceSet) add(id, 1000);
 
   for (const c of all) {
+    if (futureIds.has(c.id)) { scores.set(c.id, -1000); continue; }
     // 2) 正文/摘要命中：每命中 +12，封顶 60
     const mainHits = hitsOf(c, corpus);
     if (mainHits > 0) add(c.id, Math.min(mainHits * 12, 60));
@@ -2522,10 +2634,10 @@ function selectSceneCharacters(workId, opts = {}) {
     const relations = prepare('SELECT from_character_id, to_character_id FROM character_relations WHERE work_id = ?').all(workId);
     const linkCount = new Map();
     for (const r of relations) {
-      if (signaled.has(r.from_character_id) && !signaled.has(r.to_character_id)) {
+      if (signaled.has(r.from_character_id) && !signaled.has(r.to_character_id) && !futureIds.has(r.to_character_id)) {
         linkCount.set(r.to_character_id, (linkCount.get(r.to_character_id) || 0) + 1);
       }
-      if (signaled.has(r.to_character_id) && !signaled.has(r.from_character_id)) {
+      if (signaled.has(r.to_character_id) && !signaled.has(r.from_character_id) && !futureIds.has(r.from_character_id)) {
         linkCount.set(r.from_character_id, (linkCount.get(r.from_character_id) || 0) + 1);
       }
     }
@@ -2533,13 +2645,17 @@ function selectSceneCharacters(workId, opts = {}) {
   }
 
   const ranked = all
-    .map((c) => ({ c, s: scores.get(c.id) || 0 }))
-    .sort((a, b) => b.s - a.s || String(a.c.name).localeCompare(String(b.c.name), 'zh'));
+    .map((c) => ({ c, s: scores.get(c.id) ?? 0 }))
+    .sort((a, b) => b.s - a.s || String(a.c.name).localeCompare(String(b.c.name), 'vi'));
 
   const chosen = ranked.filter((r) => r.s > 0);
   if (chosen.length < SCENE_FALLBACK_COUNT) {
-    const rest = ranked.filter((r) => r.s <= 0);
+    const rest = ranked.filter((r) => r.s <= 0 && !futureIds.has(r.c.id));
     chosen.push(...rest.slice(0, SCENE_FALLBACK_COUNT - chosen.length));
+  }
+  if (chosen.length < SCENE_FALLBACK_COUNT) {
+    const fallbackFuture = ranked.filter((r) => !chosen.includes(r));
+    chosen.push(...fallbackFuture.slice(0, SCENE_FALLBACK_COUNT - chosen.length));
   }
   return { sceneCharacters: chosen.slice(0, SCENE_CHAR_CAP).map((r) => r.c), scores };
 }
@@ -2606,53 +2722,112 @@ function buildCharacterCards(chars, cap) {
   return level > 0 ? `${text}\n…（角色卡层超预算：长字段已分级压缩，每张卡核心信息完整）` : text;
 }
 
-// 世界观词条统一筛选：固定(pinned)优先 + 关键词命中，按 priority 降序限量 30。
+function isFutureLedgerEvent(e, currentChNum, chapterPosById) {
+  if (!Number.isFinite(currentChNum) || currentChNum <= 0) return false;
+  if (e?.chapter_id && chapterPosById?.has(Number(e.chapter_id))) {
+    if (chapterPosById.get(Number(e.chapter_id)) + 1 > currentChNum) return true;
+  }
+  const s = String(e?.summary || '');
+  const chM = /\bCh\.(\d+)/i.exec(s);
+  if (chM && Number(chM[1]) > currentChNum) return true;
+  const klM = /\bKL-(\d+)/i.exec(s);
+  if (klM) {
+    const kl = Number(klM[1]);
+    if (kl >= 10 && currentChNum < 100) return true;
+    if (kl >= 2 && currentChNum <= 20) return true;
+  }
+  if (/(?:KỶ\s*|K)([2-7])(?:\b|–)/i.test(s) && currentChNum < 261) return true;
+  return false;
+}
+
+const VI_TERM_STOPWORDS = new Set([
+  'của', 'và', 'là', 'cho', 'với', 'trong', 'từ', 'này', 'kia', 'đó', 'một', 'hai', 'các', 'những',
+  'người', 'được', 'không', 'khi', 'để', 'tại', 'theo', 'về', 'trên', 'dưới', 'sau', 'trước',
+  'đã', 'sẽ', 'đang', 'làm', 'ra', 'vào', 'lên', 'xuống', 'nên', 'vì', 'nhưng', 'hoặc', 'hay',
+  'cũng', 'vẫn', 'rồi', 'thì', 'mà', 'bị', 'do', 'bằng', 'hơn', 'rất', 'quá', 'mọi', 'từng',
+]);
+
+function keywordMatchesCorpus(kwLower, corpusLower) {
+  const k = String(kwLower || '').trim();
+  if (k.length < 2) return false;
+  if (/^[a-z0-9_-]{2,3}$/.test(k)) {
+    const escaped = k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:[^a-z0-9_]|$)`, 'i').test(corpusLower);
+  }
+  return corpusLower.includes(k);
+}
+
+// 世界观词条统一筛选：固定(pinned)优先 + 关键词命中，按 priority + hitCount 降序限量 30。
 // buildAIContext（UI 预览）与 buildNovelContext（创作内核）共用，避免两套规则分叉。
 function pickWorldEntries(workId, corpus) {
   const rows = prepare('SELECT * FROM world_entries WHERE work_id = ? ORDER BY is_pinned DESC, priority DESC, position ASC, id ASC').all(workId);
-  const out = [];
+  const corpusLower = String(corpus || '').toLowerCase();
+  const candidates = [];
   for (const entry of rows) {
-    if (out.length >= 30) break;
     const pinned = Number(entry.is_pinned) === 1;
-    let matched = pinned;
-    if (!matched) {
-      const keywords = String(entry.keywords || '').split(/[,，、\s]+/).map((k) => k.trim().toLowerCase()).filter(Boolean);
-      matched = keywords.some((k) => corpus.includes(k));
+    const keywords = splitCommaTerms(entry.keywords).map((k) => k.toLowerCase());
+    const hits = keywords.filter((k) => keywordMatchesCorpus(k, corpusLower));
+    if (pinned || hits.length > 0) {
+      candidates.push({ entry, pinned, hitCount: hits.length, matchedKeywords: hits });
     }
-    if (matched) out.push(entry);
   }
-  return out;
+  candidates.sort((a, b) =>
+    (Number(b.pinned) - Number(a.pinned))
+    || (Number(b.entry.priority ?? 50) - Number(a.entry.priority ?? 50))
+    || (b.hitCount - a.hitCount)
+    || ((Number(a.entry.position) || 0) - (Number(b.entry.position) || 0))
+    || (a.entry.id - b.entry.id)
+  );
+  return candidates.slice(0, 30).map((x) => Object.assign(x.entry, { _matched_keywords: x.matchedKeywords }));
 }
 
-// 设定词条筛选：与世界观词条同源思路，但 terms 表没有 pinned/priority，
-// 因此用「关键词命中权重 + 最近更新优先」作为稳定排序，保证最近归档的
-// 稀缺度/属性/素材库等写作约束在相关章节装配时优先可见。
+// 设定词条筛选：与世界观词条同源思路，结合短语 tag 命中 + 2-gram 词组 + 关键词权重排序。
 function pickTerms(workId, corpus) {
   const rows = prepare('SELECT * FROM terms WHERE work_id = ? ORDER BY updated_at DESC, id DESC').all(workId);
   const corpusLower = String(corpus || '').toLowerCase();
-  const tokens = corpusLower
-    .split(/[\s,，、。；;！？?：“”"'‘’（）()/\\]+/)
+  const rawWords = corpusLower
+    .split(/[\s,，、。；;！？?：“”"'‘’（）()/\\|[\]]+/)
     .map((k) => k.trim())
-    .filter((k) => k.length >= 2)
-    .slice(0, 60);
+    .filter(Boolean);
+  const tokens = rawWords
+    .filter((k) => k.length >= 2 && !VI_TERM_STOPWORDS.has(k))
+    .slice(0, 70);
+  const bigrams = [];
+  for (let i = 0; i < rawWords.length - 1 && bigrams.length < 70; i++) {
+    const a = rawWords[i];
+    const b = rawWords[i + 1];
+    if (a.length >= 2 && b.length >= 2 && !(VI_TERM_STOPWORDS.has(a) && VI_TERM_STOPWORDS.has(b))) {
+      bigrams.push(`${a} ${b}`);
+    }
+  }
   const scored = rows.map((t, idx) => {
     const title = String(t.title || '').toLowerCase();
     const tags = String(t.tags || '').toLowerCase();
     const content = String(t.content || '').slice(0, 800).toLowerCase();
     let score = 0;
-    for (const token of tokens) {
-      if (title.includes(token)) score += 3;
-      if (tags.includes(token)) score += 2;
-      if (content.includes(token)) score += 1;
+    // 1) Khớp cụm tag chính xác từ tags phân tách dấu phẩy (tín hiệu mạnh nhất)
+    for (const tagPhrase of splitCommaTerms(tags)) {
+      if (keywordMatchesCorpus(tagPhrase, corpusLower)) score += 6;
     }
-    // 标题含「体系/素材库」的词条是跨章写作约束（稀缺度、属性分类、收力素材），
-    // 视为 pinned 等价物置顶，避免被关键词命中权重挤到 cap 之外。
-    if (/体系|素材库|写作标准/.test(title)) score += 8;
-    if (idx < 6) score += 1; // 最近更新的词条视为当前写作约束的候选，避免全量不可见
+    // 2) Khớp cụm 2 từ tiếng Việt (giảm nhiễu từ đơn)
+    for (const bg of bigrams) {
+      if (title.includes(bg)) score += 5;
+      else if (tags.includes(bg)) score += 4;
+      else if (content.includes(bg)) score += 2;
+    }
+    // 3) Khớp token đơn (bỏ stopword & token Latin quá ngắn)
+    for (const token of tokens) {
+      if (/^[a-z0-9_-]{1,2}$/.test(token)) continue;
+      if (title.includes(token)) score += 2;
+      if (tags.includes(token)) score += 1.5;
+      if (content.includes(token)) score += 0.5;
+    }
+    if (/体系|素材库|写作标准|quy ước/i.test(title)) score += 6;
+    if (score > 0 && idx < 6) score += 0.5;
     return { t, score };
   });
   return scored
-    .filter((x) => x.score > 0)
+    .filter((x) => x.score >= 2)
     .sort((a, b) => b.score - a.score || a.t.id - b.t.id)
     .slice(0, 12)
     .map((x) => x.t);
@@ -2691,8 +2866,9 @@ function buildAIContext(chapterId) {
     recentSummaries: [...allChap.slice(Math.max(0, pos - 3), pos).map((c) => c.summary || ''), chapter.summary || '']
   });
 
-  const worldEntries = pickWorldEntries(work.id, corpus);
-  const termEntries = pickTerms(work.id, corpus);
+  const knowledgeCorpus = [corpus, chapter.author_note || '', JSON.stringify(blueprint || {})].join(' ').toLowerCase();
+  const worldEntries = pickWorldEntries(work.id, knowledgeCorpus);
+  const termEntries = pickTerms(work.id, knowledgeCorpus);
 
   const charNames = characters.map((c) => c.name).join('、');
   const replaceVars = (text = '') => String(text)
@@ -2799,12 +2975,15 @@ function seedRedlinesIfEmpty() {
 }
 
 // 读取红线：全局默认 + 作品级覆盖（作品级存在时优先于同名全局项）。
-// 解析红线条目的豁免词清单（JSON 数组字符串 → 字符串数组）。
+// 解析红线条目的豁免词清单（支持 JSON 数组字符串，也兼容 cũ CSV 逗号分隔）。
 function parseRedlineExceptions(row) {
+  const raw = String(row?.exceptions || '').trim();
+  if (!raw) return [];
   try {
-    const arr = JSON.parse(String(row.exceptions || '[]'));
-    return Array.isArray(arr) ? arr.map((s) => String(s).trim()).filter(Boolean).slice(0, 20) : [];
-  } catch (_) { return []; }
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) return arr.map((s) => String(s).trim()).filter(Boolean).slice(0, 20);
+  } catch (_) { /* 兼容逗号分隔 */ }
+  return raw.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean).slice(0, 20);
 }
 
 function listRedlines(workId) {
@@ -2890,14 +3069,16 @@ function scanAgainstRedlines(rows, text, opts = {}) {
   const source = String(text || '').slice(0, 1000000);
   if (!source) return hits;
   const clean = opts.skip_dialogue === true
-    ? source.replace(/“[^”]*”|「[^」]*」|‘[^’]*’|『[^』]*』/g, '')
+    ? source.replace(/“[^”]*”|「[^」]*」|‘[^’]*’|『[^』]*』|"[^"\n]*"/g, '')
     : source;
   if (!clean) return hits;
+  const cleanLower = clean.toLowerCase();
   for (const r of rows) {
     if (!Number(r.enabled)) continue;
     const pattern = String(r.pattern || '');
     if (!pattern || pattern.length > 500) continue; // 超长/异常模式跳过（防病态正则）
     const exceptions = Array.isArray(r.exceptions) ? r.exceptions.filter((s) => String(s || '').length <= 100) : [];
+    const exLower = exceptions.map((s) => s.toLowerCase());
     let count = 0;
     let sample = '';
     try {
@@ -2906,6 +3087,23 @@ function scanAgainstRedlines(rows, text, opts = {}) {
         const found = (clean.match(re) || []).filter((m) => !exceptions.some((e) => m.includes(e)));
         count = found.length;
         sample = found[0] || '';
+      } else if (/[A-Za-zÀ-ỹ]/.test(pattern)) {
+        // 拉丁/越语词组支持大小写不敏感 + 按词边界与豁免词重叠跳过
+        const escPat = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(r.kind === 'word' ? `(?<![\\p{L}\\p{N}_])${escPat}(?![\\p{L}\\p{N}_])` : escPat, 'giu');
+        let m;
+        while ((m = re.exec(clean)) !== null) {
+          const idx = m.index;
+          const matchLen = m[0].length;
+          const exempt = exLower.some((e) => {
+            const start = Math.max(0, idx - e.length);
+            const end = Math.min(cleanLower.length, idx + matchLen + e.length);
+            return cleanLower.slice(start, end).includes(e);
+          });
+          if (exempt) continue;
+          count += 1;
+          if (!sample) sample = clean.slice(Math.max(0, idx - 14), idx + matchLen + 14);
+        }
       } else {
         let idx = -1;
         while ((idx = clean.indexOf(pattern, idx + 1)) !== -1) {
@@ -3524,15 +3722,23 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
         isMentioned: (c) => namesOfCharacter(c).some((nm) => countNameHits(nm, castPlanCorpus) > 0),
       })
     : { kept: allCharacters, dropped: [], hidden: 0 };
+  const currentChNum = chapter ? Number(chapter.position) + 1 : null;
+  const chapterPosById = new Map(allChapters.map((c) => [Number(c.id), Number(c.position)]));
+  // Loại các sự kiện mốc tương lai (vd [ĐÍCH TRUYỆN Ch.2000], [KỶ 2..7]) khỏi tín hiệu gọi nhân vật ở chương sớm.
+  const eventsForCast = Number.isFinite(currentChNum)
+    ? allEvents.filter((e) => !isFutureLedgerEvent(e, currentChNum, chapterPosById))
+    : allEvents;
   const { sceneCharacters } = selectSceneCharacters(workId, {
     plotlineId: chapter?.plotline_id || null,
     corpus,
+    chapterBodyCorpus: [chapter?.title || '', chapter?.summary || '', plainTextHead(chapter?.content || '', 3000)].join(' '),
     forceIds: forcedIds,
+    chapterNum: currentChNum,
     characters: castSource.kept,
     extraTexts: [
       chapter?.author_note || '', work.author_note || '',
       JSON.stringify(blueprint || {}),
-      allEvents.slice(0, 30).map((e) => e.summary).join(' ')
+      eventsForCast.slice(0, 30).map((e) => e.summary).join(' ')
     ],
     recentSummaries
   });
@@ -3555,64 +3761,106 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
 
   // 人物关系（仅出场角色之间）：启用游标时改用「截至本章」的时态关系（旧字段只是最新值投影）。
   const sceneIdList = sceneCharacters.map((c) => c.id);
-  const relations = sceneIdList.length > 1
+  const sceneRankMap = new Map(sceneIdList.map((id, i) => [Number(id), i]));
+  const relationsRaw = sceneIdList.length > 1
     ? prepare(`
         SELECT * FROM character_relations WHERE work_id = ? AND
         from_character_id IN (${sceneIdList.map(() => '?').join(',')}) AND to_character_id IN (${sceneIdList.map(() => '?').join(',')})
       `).all(workId, ...sceneIdList, ...sceneIdList)
     : [];
+  const relations = relationsRaw.slice().sort((a, b) => {
+    const ra = (sceneRankMap.get(Number(a.from_character_id)) ?? 99) + (sceneRankMap.get(Number(a.to_character_id)) ?? 99);
+    const rb = (sceneRankMap.get(Number(b.from_character_id)) ?? 99) + (sceneRankMap.get(Number(b.to_character_id)) ?? 99);
+    return ra - rb || (Number(a.id) - Number(b.id));
+  });
+  const relCap = capOfId('relations') || 800;
+  const relDescLim = relations.length > 5 ? 48 : 120;
+  const buildRelLine = (from, rel, to, desc) => `${from} —${rel || '关系'}→ ${to}${desc ? `（${String(desc).slice(0, relDescLim)}）` : ''}`;
+  const packWithinCap = (lines, cap) => {
+    const out = [];
+    let used = 0;
+    for (const line of lines) {
+      if (out.length && used + line.length + 1 > cap) break;
+      out.push(line);
+      used += line.length + 1;
+    }
+    return out.join('\n');
+  };
   const temporalRelations = cursorUsable
     ? StoryState.Temporal.relationsForNames(cursor, sceneIdList.map((id) => nameById.get(id))).rows
     : null;
   const relationsText = temporalRelations
-    ? temporalRelations.map((r) => `${r.from} —${r.relation || '关系'}→ ${r.to}${r.description ? `（${r.description.slice(0, 160)}）` : ''}`).join('\n')
+    ? packWithinCap(temporalRelations.map((r) => buildRelLine(r.from, r.relation, r.to, r.description)), relCap)
     : (relations.length
-        ? relations.map((r) => `${nameById.get(r.from_character_id) || '?'} —${r.relation || '关系'}→ ${nameById.get(r.to_character_id) || '?'}${r.description ? `（${r.description.slice(0, 160)}）` : ''}`).join('\n')
+        ? packWithinCap(relations.map((r) => buildRelLine(nameById.get(r.from_character_id) || '?', r.relation, nameById.get(r.to_character_id) || '?', r.description)), relCap)
         : '');
   const relationsForResponse = temporalRelations
     ? temporalRelations.map((r) => ({ from: r.from, to: r.to, relation: r.relation, description: r.description }))
     : relations.map((r) => ({ from: nameById.get(r.from_character_id) || null, to: nameById.get(r.to_character_id) || null, relation: r.relation, description: r.description }));
 
-  // 世界观词条：固定(pinned)优先 + 关键词命中，按 priority 降序限量截断（与 UI 预览共用 pickWorldEntries）。
-  const worldEntries = pickWorldEntries(workId, corpus);
+  // 世界观词条 & 设定词条：Kết hợp corpus chương + blueprint_json + author_note để chương mới chưa viết vẫn kích hoạt chuẩn.
+  const knowledgeCorpus = [corpus, chapter?.author_note || '', JSON.stringify(blueprint || {})].join(' ').toLowerCase();
+  const worldEntries = pickWorldEntries(workId, knowledgeCorpus);
   const worldEntriesText = worldEntries.map((w) => `【${w.title}】${String(w.content || '').slice(0, 600)}`).join('\n');
 
-  // 设定词条：与世界观同源的分层约束。terms 没有 pinned/priority，按「命中权重 + 最近更新」排序；
-  // 每条截 300 字，层 cap 由 layers.mjs 的 terms 层统一核算。
-  const termEntries = pickTerms(workId, corpus);
-  const termEntriesText = termEntries.map((t) => `【${t.title}】${String(t.content || '').slice(0, 300)}`).join('\n');
+  // 设定词条：与世界观同源的分层约束。每条截 300 字，层 cap 由 layers.mjs 的 terms 层统一核算。
+  const termEntries = pickTerms(workId, knowledgeCorpus);
+  const termCap = capOfId('terms') || 800;
+  const termTitlesChars = termEntries.reduce((s, t) => s + String(t.title || '').length + 4, 0);
+  const termSliceLim = termEntries.length ? Math.max(24, Math.floor((termCap - termTitlesChars) / termEntries.length)) : 240;
+  const termEntriesText = packWithinCap(termEntries.map((t) => `【${t.title}】${String(t.content || '').slice(0, termSliceLim)}`), termCap);
 
   const worldNote = cursorUsable ? withCursorNote('设定资料（作品级，非历史事实）') : '';
   const termsNote = cursorUsable ? withCursorNote('设定资料（作品级，非历史事实）') : '';
 
-  // 大纲层：卷 + 剧情线 + 章节标题/摘要（长作品只给前 30 + 最近 40，中间省略计数）
-  const outlineLines = [];
-  for (const v of volumes) outlineLines.push(`【卷】${v.title}${v.summary ? `：${v.summary.slice(0, 200)}` : ''}`);
-  const temporalPlotlines = cursorUsable ? StoryState.Temporal.plotlineStatesOf(cursor) : null;
-  for (const p of plotlines) {
-    if (temporalPlotlines) {
-      // T5（剧情线）：启用游标时只采用截至本章的时态状态；旧 summary 是“最新值”，不得当历史。
-      const st = temporalPlotlines.get(String(p.title)) || temporalPlotlines.get(String(p.id)) || null;
-      outlineLines.push(`【${p.kind === 'side' ? '支线' : '主线'}】${p.title}${st ? `：${String(st.state || '状态未登记').slice(0, 60)}${st.summary ? `｜${st.summary.slice(0, 160)}` : ''}` : '：（截至本章时态状态未登记；旧摘要不采用）'}`);
-    } else {
-      outlineLines.push(`【${p.kind === 'side' ? '支线' : '主线'}】${p.title}${p.summary ? `：${p.summary.slice(0, 200)}` : ''}`);
+  const outlineCap = capOfId('outline') || 2800;
+  const buildOutline = (sumVol, sumPlot, sumCh, keepWindow = null, compactEdges = false) => {
+    const lines = [];
+    for (const v of volumes) {
+      const lim = chapter?.volume_id === v.id ? (compactEdges ? 140 : 200) : sumVol;
+      lines.push(`【卷】${v.title}${v.summary && lim > 0 ? `：${v.summary.slice(0, lim)}` : ''}`);
     }
-  }
-  const total = allChapters.length;
-  const skip = total > 70 ? total - 40 : -1;
-  const shown = allChapters.filter((c, i) => skip < 0 || i < 30 || i >= skip || c.id === chapter?.id);
-  if (skip >= 0) outlineLines.push(`（中间 ${total - 70} 章已省略，仅列最近进展）`);
-  // 说明句放在章节列表**之前**：层是按 cap 从头部截断的（见长期记忆层的同源教训），
-  // 挂在末尾必然先被 2800 字预算切掉，模型永远看不见这条规则。
-  if (chapterIndex >= 0) outlineLines.push('（大纲中标注【未来章·禁止写入】的条目仅用于避免矛盾，不得提前写入正文）');
-  if (cursorUsable) outlineLines.push(`（时态游标：截至第${cursor.index + 1}节${cursor.boundary === 'before' ? '章前' : '章后'}｜已发生章节为事实；带【未来章·禁止写入】的条目是后续计划，不得当作已发生事实）`);
-  for (const c of shown) {
-    const marker = c.id === chapter?.id ? '★' : '';
-    const future = chapterIndex >= 0 && allChapters.indexOf(c) > chapterIndex;
-    const prefix = future ? '【未来章·禁止写入】' : '';
-    outlineLines.push(`${prefix}第${c.position + 1}节${marker} ${c.title}${c.summary ? `：${c.summary.slice(0, 120)}` : ''}`);
-  }
-  const outlineText = outlineLines.join('\n');
+    const temporalPlotlines = cursorUsable ? StoryState.Temporal.plotlineStatesOf(cursor) : null;
+    for (const p of plotlines) {
+      if (temporalPlotlines) {
+        const st = temporalPlotlines.get(String(p.title)) || temporalPlotlines.get(String(p.id)) || null;
+        lines.push(`【${p.kind === 'side' ? '支线' : '主线'}】${p.title}${st ? `：${String(st.state || '状态未登记').slice(0, 60)}${st.summary ? `｜${st.summary.slice(0, 160)}` : ''}` : '：（截至本章时态状态未登记；旧摘要不采用）'}`);
+      } else {
+        const lim = chapter?.plotline_id === p.id ? (compactEdges ? 140 : 200) : sumPlot;
+        lines.push(`【${p.kind === 'side' ? '支线' : '主线'}】${p.title}${p.summary && lim > 0 ? `：${p.summary.slice(0, lim)}` : ''}`);
+      }
+    }
+    const total = allChapters.length;
+    const skip = total > 70 ? total - 40 : -1;
+    let shownList = allChapters.filter((c, i) => skip < 0 || i < 30 || i >= skip || c.id === chapter?.id);
+    if (keepWindow && chapterIndex >= 0) {
+      const nearSet = new Set();
+      for (let i = Math.max(0, chapterIndex - keepWindow); i <= Math.min(total - 1, chapterIndex + keepWindow); i++) nearSet.add(allChapters[i].id);
+      const headKeep = compactEdges ? 3 : 5;
+      const tailKeep = compactEdges ? 4 : 6;
+      shownList = shownList.filter((c, idx) => nearSet.has(c.id) || idx < headKeep || idx >= shownList.length - tailKeep || c.id === chapter?.id);
+    }
+    if (skip >= 0 || (keepWindow && shownList.length < total)) {
+      lines.push(`（大纲共 ${total} 节，此处列关键卷/线与当前邻近 ${shownList.length} 节，其余可用 novel_lookup 查回）`);
+    }
+    if (chapterIndex >= 0) lines.push('（大纲中标注【未来章·禁止写入】的条目仅用于避免矛盾，不得提前写入正文）');
+    if (cursorUsable) lines.push(`（时态游标：截至第${cursor.index + 1}节${cursor.boundary === 'before' ? '章前' : '章后'}｜已发生章节为事实；带【未来章·禁止写入】的条目是后续计划，不得当作已发生事实）`);
+    for (const c of shownList) {
+      const marker = c.id === chapter?.id ? '★' : '';
+      const future = chapterIndex >= 0 && allChapters.indexOf(c) > chapterIndex;
+      const prefix = future ? '【未来章·禁止写入】' : '';
+      const isNear = !chapter || c.id === chapter.id || c.id === prevChapter?.id || c.id === nextChapter?.id;
+      const cLim = isNear ? (compactEdges ? 90 : 120) : sumCh;
+      lines.push(`${prefix}第${c.position + 1}节${marker} ${c.title}${c.summary && cLim > 0 ? `：${c.summary.slice(0, cLim)}` : ''}`);
+    }
+    return { text: lines.join('\n'), shown: shownList };
+  };
+  let outBuilt = buildOutline(200, 200, 120, null);
+  if (outBuilt.text.length > outlineCap) outBuilt = buildOutline(100, 100, 36, null);
+  if (outBuilt.text.length > outlineCap) outBuilt = buildOutline(70, 70, 24, 6);
+  if (outBuilt.text.length > outlineCap) outBuilt = buildOutline(0, 0, 0, 3, true);
+  const outlineText = outBuilt.text;
+  const shown = outBuilt.shown;
   // 溯源：大纲层实际列出了哪些章（>70 章时中间会被省略，清单要如实反映"列了哪些"，
   // 否则"这层缺了第 40 章"会被误读成数据丢失，而不是既定的省略策略）。
   const shownChapterIds = shown.map((c) => c.id);
@@ -3625,12 +3873,26 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
   const memoryRowId = memoryRow ? memoryRow.id : null;
   // T5：没有章节归属的全书摘要不进历史事实层（可在界面只读查看，或经存量重建后使用）。
   const memoryPolicy = StoryState.Temporal.memoryLayerPolicyOf(cursor);
-  const events = allEvents.slice(0, 30);
+  const pastEvents = Number.isFinite(currentChNum)
+    ? allEvents.filter((e) => !isFutureLedgerEvent(e, currentChNum, chapterPosById))
+    : allEvents;
+  const events = pastEvents.slice(0, 30);
   const eventsText = events.length
     ? events.map((e, i) => `${events.length - i}. [${e.kind}] ${e.summary.slice(0, 200)}`).join('\n')
     : '（暂无事件账本记录）';
-  // 未闭合伏笔：写作时必须照顾的“欠账”，也是 novel_consistency 的核对依据。
-  const openForeshadows = allEvents.filter((e) => e.kind === 'foreshadow' && e.foreshadow_status !== 'resolved' && e.foreshadow_status !== 'dropped').slice(0, 20);
+  // 未闭合伏笔：ưu tiên xếp phục bút thuộc chương gần hiện tại lên đầu trước khi cắt cap 1200.
+  const openForeshadowsRaw = allEvents.filter((e) => e.kind === 'foreshadow' && e.foreshadow_status !== 'resolved' && e.foreshadow_status !== 'dropped');
+  if (Number.isFinite(currentChNum)) {
+    openForeshadowsRaw.sort((a, b) => {
+      const chOf = (ev) => {
+        if (ev.chapter_id && chapterPosById.has(Number(ev.chapter_id))) return chapterPosById.get(Number(ev.chapter_id)) + 1;
+        const m = /\bCh\.(\d+)/i.exec(String(ev.summary || ''));
+        return m ? Number(m[1]) : 9999;
+      };
+      return Math.abs(chOf(a) - currentChNum) - Math.abs(chOf(b) - currentChNum) || (a.id - b.id);
+    });
+  }
+  const openForeshadows = openForeshadowsRaw.slice(0, 20);
   const foreshadowText = openForeshadows.length
     ? openForeshadows.map((e) => `#${e.id} ${e.summary.slice(0, 160)}${e.resolves_event_id ? `（已被 #${e.resolves_event_id} 回收）` : ''}`).join('\n')
     : '';
@@ -3906,7 +4168,7 @@ async function buildNovelContext(workId, chapterId, mode = 'full', contextOpts =
     try {
       const comp = StoryState.compositionOf(workId, chapter.id);
       if (comp) {
-        const built = StoryState.storyStateLayerOf(comp);
+        const built = StoryState.storyStateLayerOf(comp, { priorityCharacterIds: sceneIdList });
         if (built && (built.text || StoryState.isEnabled(workId))) {
           storyStateLayer = L('story_state', built.text || '【故事状态】当前暂无已确认的状态事实；不得把候选内容当作正典。', {
             sourceIds: comp.timelineView.visible.slice(0, 20).map((t) => t.id).filter((x) => x !== null),
@@ -6025,6 +6287,65 @@ async function handleAPI(req, res, pathname, query) {
     if (!author.ok) return sendError(res, author.status, author.message);
   }
 
+  // Nhập lô nhân vật hàng loạt (tối đa 500 nhân vật/lượt trong 1 transaction, phục vụ tuyến truyện lớn)
+  if (resource === 'characters' && segments[2] === 'batch' && method === 'POST') {
+    const author = requireAuthorChannel(req, 'Tạo hàng loạt nhân vật');
+    if (!author.ok) return sendError(res, author.status, author.message);
+    const parsed = await readBodyOrError(req, res);
+    if (!parsed.ok) return;
+    const body = parsed.body || {};
+    const workId = Number(body.work_id);
+    if (!workId || !prepare('SELECT id FROM works WHERE id = ?').get(workId)) {
+      return sendError(res, 400, 'work_id không hợp lệ hoặc tác phẩm không tồn tại');
+    }
+    const items = Array.isArray(body.items) ? body.items.slice(0, 500) : [];
+    if (!items.length) return sendError(res, 400, 'Danh sách items rỗng');
+    const plotlineId = Number(body.plotline_id) || 0;
+    const validPlotline = plotlineId
+      ? prepare('SELECT id FROM plotlines WHERE id = ? AND work_id = ?').get(plotlineId, workId)
+      : null;
+    const skipDup = body.skip_duplicates !== false;
+    const existingNames = new Set(
+      prepare('SELECT name FROM characters WHERE work_id = ?').all(workId).map((r) => String(r.name || '').trim().toLowerCase())
+    );
+    const colors = ['#8b5cf6', '#f43f5e', '#10b981', '#3b82f6', '#f59e0b', '#14b8a6', '#ef4444', '#6366f1'];
+    const created = [];
+    let skipped = 0;
+    withTransaction(() => {
+      for (const raw of items) {
+        const name = asString(raw?.name, '').trim();
+        if (!name) { skipped += 1; continue; }
+        if (skipDup && existingNames.has(name.toLowerCase())) { skipped += 1; continue; }
+        existingNames.add(name.toLowerCase());
+        const newId = insertRow('characters', {
+          work_id: workId,
+          name,
+          identity: asString(raw.identity, ''),
+          appearance: asString(raw.appearance, ''),
+          personality: asString(raw.personality, ''),
+          background: asString(raw.background, ''),
+          status: asString(raw.status, ''),
+          avatar_color: asString(raw.avatar_color, colors[created.length % colors.length]),
+          mes_example: asString(raw.mes_example, ''),
+          tags: asString(raw.tags, ''),
+          system_prompt: asString(raw.system_prompt, ''),
+          aliases: asString(raw.aliases, ''),
+        });
+        if (validPlotline) {
+          prepare('INSERT INTO plotline_characters (work_id, plotline_id, character_id, status, notes) VALUES (?, ?, ?, ?, ?)')
+            .run(workId, validPlotline.id, newId, asString(raw.status, '').slice(0, 120), 'Tạo theo lô');
+        }
+        created.push({ id: newId, name });
+      }
+    });
+    if (created.length) {
+      touchWork(workId);
+      notifyChange('characters', { workId });
+      if (validPlotline) notifyChange('plotline_characters', { workId });
+    }
+    return sendJSON(res, 201, { ok: true, work_id: workId, created: created.length, skipped, items: created });
+  }
+
   // ---------- 🐞 运行追踪（调试录制） ----------
   // 本组接口自身不参与追踪（debug-trace 的 isExcludedPath 排除 /api/debug），
   // 否则「查看追踪」这个动作会不断产生新的追踪数据。
@@ -6344,6 +6665,44 @@ async function handleAPI(req, res, pathname, query) {
     });
     res.end(text);
     return;
+  }
+
+  // Xem trước kích hoạt Thế giới quan & Thuật ngữ cho 1 chương bất kỳ (đồng bộ 100% logic pickWorldEntries & pickTerms)
+  if (resource === 'novel' && segments[2] === 'world_preview' && method === 'GET') {
+    const workId = Number(query.work_id) || 0;
+    const chapterId = Number(query.chapter_id) || 0;
+    const work = workId ? prepare('SELECT id, title, description FROM works WHERE id = ?').get(workId) : null;
+    if (!work) return sendError(res, 404, 'Tác phẩm không tồn tại');
+    const chapter = chapterId ? prepare('SELECT * FROM chapters WHERE id = ? AND work_id = ?').get(chapterId, workId) : null;
+    const allChap = prepare('SELECT id, title, summary, position FROM chapters WHERE work_id = ? ORDER BY position ASC, id ASC').all(workId);
+    const idx = chapter ? allChap.findIndex((c) => c.id === chapter.id) : -1;
+    const prevChap = idx > 0 ? allChap[idx - 1] : null;
+    const baseCorpus = [
+      work.title, work.description,
+      chapter?.title || '', chapter?.summary || '', plainTextHead(chapter?.content || '', 3000),
+      prevChap?.title || '', prevChap?.summary || '',
+      chapter?.author_note || '', chapter?.blueprint_json || ''
+    ].join(' ').toLowerCase();
+    const we = pickWorldEntries(workId, baseCorpus);
+    const te = pickTerms(workId, baseCorpus);
+    const weOut = we.map((w) => ({
+      id: w.id, title: w.title, is_pinned: Number(w.is_pinned) === 1, priority: w.priority ?? 50,
+      chars: String(w.content || '').length, matched_keywords: w._matched_keywords || []
+    }));
+    const teOut = te.map((t) => ({
+      id: t.id, title: t.title, category_id: t.category_id, tags: t.tags || '',
+      chars: String(t.content || '').length
+    }));
+    return sendJSON(res, 200, {
+      ok: true,
+      work_id: workId,
+      chapter_id: chapter ? chapter.id : null,
+      chapter_title: chapter ? chapter.title : '(Toàn tác phẩm)',
+      world_entries: weOut,
+      world_total_chars: weOut.reduce((s, x) => s + Math.min(600, x.chars), 0),
+      terms: teOut,
+      terms_total_chars: teOut.reduce((s, x) => s + Math.min(300, x.chars), 0),
+    });
   }
 
   // AI 上下文：角色卡 / 世界观 / 作者注（+ OpenViking 语义召回层）
@@ -7368,6 +7727,71 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
       note: 'effective_from/to 与 chapter_index 都是 0 基下标（0 = 第一章）；展示给作者/模型时必须 +1。',
     });
   }
+  if (method === 'POST' && leaf === 'facts') {
+    const author = requireAuthorChannel(req, 'Ghi sự thật cốt truyện / bí mật tiết lộ');
+    if (!author.ok) return sendError(res, author.status, author.message);
+    const body = await readBody(req);
+    const workId = workIdOf(body.work_id);
+    const id = Number(body.id) || 0;
+    const subject = asString(body.subject, '').trim();
+    const predicate = asString(body.predicate, '').trim();
+    const value = asString(body.value, '').trim();
+    const scope = StoryState.KNOWLEDGE_SCOPES.includes(String(body.scope || '')) ? String(body.scope) : 'CANON_KNOWLEDGE';
+    const stateVal = StoryState.isKnownState(String(body.state || '')) ? String(body.state) : 'known';
+    const statusVal = ['established', 'planned', 'retracted', 'superseded'].includes(String(body.status || '')) ? String(body.status) : 'established';
+    if (!workId || (!id && (!subject || !predicate || !value))) {
+      return sendError(res, 400, 'Thiếu work_id, subject, predicate hoặc value');
+    }
+    const chapterId = body.chapter_id ? Number(body.chapter_id) : null;
+    const holderId = scope === 'CHARACTER_KNOWLEDGE' && body.holder_id ? Number(body.holder_id) : null;
+    const effFrom = body.effective_from !== undefined && body.effective_from !== null && body.effective_from !== '' ? Math.max(0, Number(body.effective_from) || 0) : 0;
+    const effTo = body.effective_to !== undefined && body.effective_to !== null && body.effective_to !== '' ? Math.max(0, Number(body.effective_to) || 0) : null;
+    const storyTime = asString(body.story_time, '').trim();
+    const dedupKey = asString(body.dedup_key, '').trim() || `manual:${subject.toLowerCase()}:${predicate.toLowerCase()}`;
+    const ts = now();
+    let savedId = id;
+    if (id) {
+      const existing = prepare('SELECT * FROM story_facts WHERE id = ? AND work_id = ?').get(id, workId);
+      if (!existing) return sendError(res, 404, 'Không tìm thấy sự thật');
+      prepare(`UPDATE story_facts SET chapter_id=?, subject=?, predicate=?, value=?, scope=?, state=?, status=?, holder_id=?, effective_from=?, effective_to=?, story_time=?, updated_at=? WHERE id=? AND work_id=?`)
+        .run(
+          body.chapter_id !== undefined ? chapterId : existing.chapter_id,
+          subject || existing.subject,
+          predicate || existing.predicate,
+          value || existing.value,
+          body.scope !== undefined ? scope : existing.scope,
+          body.state !== undefined ? stateVal : existing.state,
+          body.status !== undefined ? statusVal : existing.status,
+          body.holder_id !== undefined ? holderId : existing.holder_id,
+          body.effective_from !== undefined ? effFrom : existing.effective_from,
+          body.effective_to !== undefined ? effTo : existing.effective_to,
+          body.story_time !== undefined ? storyTime : existing.story_time,
+          ts, id, workId
+        );
+    } else {
+      const info = prepare(`
+        INSERT INTO story_facts (work_id, chapter_id, subject, predicate, value, scope, state, status, holder_id, effective_from, effective_to, story_time, dedup_key, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(workId, chapterId, subject, predicate, value, scope, stateVal, statusVal, holderId, effFrom, effTo, storyTime, dedupKey, ts, ts);
+      savedId = Number(info.lastInsertRowid);
+    }
+    touchWork(workId);
+    notifyChange('story_state', { workId, id: chapterId || savedId });
+    return sendJSON(res, id ? 200 : 201, { ok: true, id: savedId, work_id: workId, fact: prepare('SELECT * FROM story_facts WHERE id = ?').get(savedId) });
+  }
+  if (method === 'DELETE' && leaf === 'facts') {
+    const author = requireAuthorChannel(req, 'Xóa sự thật cốt truyện');
+    if (!author.ok) return sendError(res, author.status, author.message);
+    const body = await readBody(req);
+    const idDel = Number(body.id || query.id) || 0;
+    const workId = workIdOf(body.work_id || query.work_id);
+    if (!idDel || !workId) return sendError(res, 400, 'Thiếu id hoặc work_id');
+    const info = prepare('DELETE FROM story_facts WHERE id = ? AND work_id = ?').run(idDel, workId);
+    if (!info.changes) return sendError(res, 404, 'Không tìm thấy sự thật');
+    touchWork(workId);
+    notifyChange('story_state', { workId, id: idDel });
+    return sendJSON(res, 200, { ok: true, deleted: idDel });
+  }
   if (method === 'GET' && leaf === 'entities') {
     const workId = workIdOf(query.work_id);
     if (!workId) return sendError(res, 400, '缺少 work_id');
@@ -7388,6 +7812,58 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
       scopes: StoryState.KNOWLEDGE_SCOPES, states: StoryState.KNOWLEDGE_STATES,
       by_character: query.character_id ? StoryState.knowledgeOf(rows, Number(query.character_id), cursor) : null,
     });
+  }
+  if (method === 'POST' && leaf === 'knowledge') {
+    const author = requireAuthorChannel(req, 'Ghi ký ức & tri thức nhân vật');
+    if (!author.ok) return sendError(res, author.status, author.message);
+    const body = await readBody(req);
+    const workId = workIdOf(body.work_id);
+    const characterId = Number(body.character_id) || 0;
+    const factKey = StoryState.normalizeFactKey(body.fact_key || '');
+    const stateVal = String(body.state || 'known');
+    if (!workId || !characterId || !factKey) {
+      return sendError(res, 400, 'Thiếu work_id, character_id hoặc fact_key');
+    }
+    if (!StoryState.isKnownState(stateVal)) {
+      return sendError(res, 400, `Trạng thái không hợp lệ (${StoryState.KNOWLEDGE_STATES.join('/')})`);
+    }
+    const chRow = prepare('SELECT id FROM characters WHERE id = ? AND work_id = ?').get(characterId, workId);
+    if (!chRow) return sendError(res, 404, 'Nhân vật không thuộc tác phẩm này');
+    const learnedIdx = Math.max(0, Number(body.learned_chapter_index) || 0);
+    const factId = body.fact_id ? Number(body.fact_id) : null;
+    const storyTime = asString(body.story_time, '');
+    const note = asString(body.note, '');
+    const source = asString(body.source, 'manual');
+    const info = prepare(`
+      INSERT INTO character_knowledge (work_id, character_id, fact_id, fact_key, state, learned_chapter_index, story_time, source, note, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(workId, characterId, factId, factKey, stateVal, learnedIdx, storyTime, source, note, now());
+    touchWork(workId);
+    notifyChange('characters', { workId, id: characterId });
+    return sendJSON(res, 201, {
+      ok: true,
+      id: Number(info.lastInsertRowid),
+      work_id: workId,
+      character_id: characterId,
+      fact_key: factKey,
+      state: stateVal,
+      learned_chapter_index: learnedIdx,
+      story_time: storyTime,
+      note,
+    });
+  }
+  if (method === 'DELETE' && leaf === 'knowledge') {
+    const author = requireAuthorChannel(req, 'Xóa ký ức nhân vật');
+    if (!author.ok) return sendError(res, author.status, author.message);
+    const body = await readBody(req);
+    const idDel = Number(body.id || query.id) || 0;
+    const workId = workIdOf(body.work_id || query.work_id);
+    if (!idDel || !workId) return sendError(res, 400, 'Thiếu id hoặc work_id');
+    const info = prepare('DELETE FROM character_knowledge WHERE id = ? AND work_id = ?').run(idDel, workId);
+    if (!info.changes) return sendError(res, 404, 'Không tìm thấy mục ký ức');
+    touchWork(workId);
+    notifyChange('characters', { workId });
+    return sendJSON(res, 200, { ok: true, deleted: idDel });
   }
   // ── R10：作者真相 / 读者已披露 / 各角色掌握（**只读派生**，不新增表、不写行、不缓存）──
   // 复用既有 story_facts / character_knowledge / chapters；章节重排/回滚/retcon/删除后必然重算，
@@ -7415,7 +7891,10 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
       facts: StoryState.readFacts(workId),
       knowledge: StoryState.readKnowledge(workId),
       chapters,
-      characters: prepare('SELECT id, name FROM characters WHERE work_id = ? ORDER BY id ASC').all(workId),
+      characters: prepare('SELECT id, name, identity, status, tags FROM characters WHERE work_id = ? ORDER BY id ASC').all(workId).map((c) => ({
+        ...c,
+        is_future: isCharacterFutureAtChapter(c, (at >= 0 ? at : 0) + 1),
+      })),
       cursor,
       character_id: query.character_id ? Number(query.character_id) : null,
     });
@@ -8716,7 +9195,10 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
         facts: StoryState.readFacts(workId),
         knowledge: StoryState.readKnowledge(workId),
         chapters,
-        characters: prepare('SELECT id, name FROM characters WHERE work_id = ? ORDER BY id ASC').all(workId),
+        characters: prepare('SELECT id, name, identity, status, tags FROM characters WHERE work_id = ? ORDER BY id ASC').all(workId).map((c) => ({
+        ...c,
+        is_future: isCharacterFutureAtChapter(c, (at >= 0 ? at : 0) + 1),
+      })),
         cursor,
       });
       return { chapter: row, cursor, view };
@@ -9373,6 +9855,22 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
     // 只回传清洗后的实际落库值：让调用方看得见"哪些键被丢了、为什么"，
     // 而不是回一个假的 ok 让它以为设置生效了。
     return sendJSON(res, 200, { ok: true, work_id: workId, thresholds: setContinuityThresholds(workId, body.thresholds) });
+  }
+  if (resource === 'namuyen' && segments[2] === 'sync' && method === 'POST') {
+    const author = requireAuthorChannel(req, 'Nam Uyên Sync');
+    if (!author.ok) return sendError(res, author.status, author.message);
+    if (!isLocalRequest(req)) return sendError(res, 403, 'Không cho phép đồng bộ từ nguồn ngoài localhost');
+    const body = await readBody(req);
+    const rootDir = asString(body.rootDir, DEFAULT_SOURCE_ROOT) || DEFAULT_SOURCE_ROOT;
+    const dryRun = body.dry_run === true;
+    const sync = syncNamUyen({ rootDir, dryRun });
+    if (sync?.work_id && !dryRun) touchWork(sync.work_id);
+    const lint = lintNamUyen();
+    return sendJSON(res, 200, { ok: true, sync, lint });
+  }
+  if (resource === 'namuyen' && segments[2] === 'lint' && (method === 'GET' || method === 'POST')) {
+    const lint = lintNamUyen();
+    return sendJSON(res, lint.ok ? 200 : 200, { ok: true, ...lint });
   }
   if (resource === 'novel' && segments[2] === 'events' && method === 'GET') {
     const workId = Number(query.work_id);
@@ -10636,7 +11134,7 @@ async function handleStoryStateRoute({ segments, method, query, req, res }) {
       const config = getConfigFromBody(body);
       if (!config.api_key) return sendError(res, 400, '请先填写 API Key');
       // 允许请求级覆盖模型（工作台阶段等需要按策略选择 flash/pro）
-      if (body.model) config.model = normalizeModel(body.model);
+      if (body.model) config.model = resolveConfigModel(config, body.model);
       if (action === 'generate_novel') {
         const result = await generateNovelFromPrompt(body.prompt, config);
         return sendJSON(res, 200, { ok: true, ...result });
@@ -11075,7 +11573,7 @@ async function ocbAutopilotCallDirect({ run, chapterId, prompt, system, maxToken
   const messages = [];
   if (system) messages.push({ role: 'system', content: String(system) });
   messages.push({ role: 'user', content: String(prompt || '') });
-  const model = normalizeModel(run.model || config.model || MODELS.fast);
+  const model = normalizeModel(resolveConfigModel(config, run.model) || config.model || MODELS.fast);
   let usage = null;
   let finish = null;
   const t0 = Date.now();

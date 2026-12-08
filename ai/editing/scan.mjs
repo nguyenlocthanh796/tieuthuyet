@@ -27,14 +27,16 @@ const SEVERITY_ORDER = { high: 0, medium: 1, low: 2 };
 const PROCESS_EXPLAIN_PATTERNS = [
   /(?:转|想|念|琢磨|排练|预演|顺|捋)[^。！？\n]{0,6}(?:了)?[^。！？\n]{0,6}(?:很多|好几|几)?(?:遍|次)[^。！？\n]{0,18}(?:顺|熟|自然|能说|能开口|说出口)/g,
   /(?:把|将)?(?:那句话|这句话|要说的话|措辞|说辞|台词)[^。！？\n]{0,14}(?:顺了|顺过|磨|练|捋|组织好|排练|预演|说出口|咽回去)/g,
+  /(?<![\p{L}\p{N}_])(?:lẩm nhẩm|nhẩm đi nhẩm lại|tập dượt câu nói|chuẩn bị kỹ lời lẽ)[^.!?\n]{0,30}(?:trước khi mở miệng|thành thạo)/giu,
 ];
-const PROCESS_EXPLAIN_RE = new RegExp(PROCESS_EXPLAIN_PATTERNS.map((r) => r.source).join('|'), 'g');
+const PROCESS_EXPLAIN_RE = new RegExp(PROCESS_EXPLAIN_PATTERNS.map((r) => r.source).join('|'), 'giu');
 const NARRATOR_INTRUSION_PATTERNS = [
   /(?:这个|那个)?(?:年纪|岁数)(?:的人)?[^。！？\n]{0,8}(?:遇到|碰上|碰到|摊上)[^。！？\n]{0,10}(?:这种|这|这样)事/g,
   /(?:换|放)(?:了|成|作)?(?:谁|别人|任何人|个人|个正常|正常人)[^。！？\n]{0,10}(?:都|也|早)(?:会|要|得|就)/g,
   /(?:正常人|普通人|一般人|任何人)[^。！？\n]{0,8}(?:都|也)(?:会|要|得)/g,
+  /(?<![\p{L}\p{N}_])(?:ở cái tuổi này|đổi lại là ai cũng|người bình thường ai mà|ai ở hoàn cảnh ấy cũng)(?![\p{L}\p{N}_])/giu,
 ];
-const NARRATOR_INTRUSION_RE = new RegExp(NARRATOR_INTRUSION_PATTERNS.map((r) => r.source).join('|'), 'g');
+const NARRATOR_INTRUSION_RE = new RegExp(NARRATOR_INTRUSION_PATTERNS.map((r) => r.source).join('|'), 'giu');
 
 /** 常见机械表达（确定性匹配；只标"命中位置"，是否该改由作者决定）。 */
 // 结构统一为 `[标签, 单个正则]`：多个模式**共用一个 global 正则**去扫，扫描结果天然不重叠
@@ -61,17 +63,20 @@ const AI_TELLS = [
   // ② 用否定前瞻钉住"与自身不重叠"，把纯叠字（在在/就就）排除掉；③ 允许中间夹一个逗号。
   ['「X 就是 X」式同义复沓', /([^\s，。！？、]{2,8})，(?:也就是|就是)\1|([^\s，。！？、]{2,8})(?!\2)就是\2/],
   ['空泛升华', /这一切[^。！？\n]{0,10}(都)?(值得|有了意义)/],
+  ['Sáo ngữ AI (khẽ nhếch/cong môi)', /[kK]hẽ (?:nhếch|cong) môi/],
+  ['Sáo ngữ AI (ánh mắt lóe lên)', /[Áá]nh mắt lóe lên/],
+  ['Sáo ngữ AI (trong lòng khẽ động)', /[Tt]rong lòng khẽ động/],
+  ['Từ đệm AI (bất giác / không khỏi)', /(?<![\p{L}\p{N}_])(?:bất giác|không khỏi)(?![\p{L}\p{N}_])/i],
+  ['Sáo ngữ AI (thời gian ngừng trôi)', /[Tt]hời gian (?:như|tựa hồ) ngừng trôi/],
 ];
-// 2026-10-02（作者第三轮逐句意见）：「叙述者在场」的两类痕迹。它们**不是用词**问题，
-// 旧规则里完全没有对应项（旧规则只管"仿佛/似乎/淡淡的"这类词面，管不到"叙述越界"）——
-// 这是它们会被稳定反复写出来的直接原因。正则集中在上面 PROCESS/NARRATOR 常量里定义，
-// 逐段定位（下面这几条）与整章密度（scanStyleDensity ⑦）共用同一份口径。
 const NARRATIVE_AI_TELLS = [
   ['过程交代·把话磨到能说出口', PROCESS_EXPLAIN_PATTERNS[0]],
   ['过程交代·组织/排练要说的话', PROCESS_EXPLAIN_PATTERNS[1]],
+  ['Quá trình chuẩn bị lời thoại', PROCESS_EXPLAIN_PATTERNS[2]],
   ['叙述者越界·替人物按年龄解释', NARRATOR_INTRUSION_PATTERNS[0]],
   ['叙述者越界·「换了谁都会…」', NARRATOR_INTRUSION_PATTERNS[1]],
   ['叙述者越界·拿"正常人"作参照', NARRATOR_INTRUSION_PATTERNS[2]],
+  ['Người kể xen vào bình luận thay nhân vật', NARRATOR_INTRUSION_PATTERNS[3]],
 ];
 const toSources = (pairs) => pairs.map(([, re]) => re.source);
 
@@ -88,7 +93,7 @@ const toSources = (pairs) => pairs.map(([, re]) => re.source);
 function makeLabeler(pairs, name = 'p') {
   const combined = new RegExp(
     pairs.map(([, re], i) => `(?<${name}${i}>${re.source})`).join('|'),
-    'g'
+    'giu'
   );
   return (text) => {
     const out = [];
@@ -687,7 +692,8 @@ function scanDialogue(paras, out) {
         suggestion: '在两三句对白之间补一个具体动作或环境反应，让说话人和场景可辨。',
       });
     }
-    if (isTalk && p.text.length >= 120) {
+    const dumpThreshold = /[\u4e00-\u9fff]/.test(p.text) ? 120 : 380;
+    if (isTalk && p.text.length >= dumpThreshold) {
       pushFinding(out, {
         rule_id: 'deterministic:dialogue-info-dump',
         severity: 'medium',
@@ -700,9 +706,10 @@ function scanDialogue(paras, out) {
   }
 }
 
-/** 网文节奏：单段过长、整章平均段长偏高。 */
+/** 网文节奏：单段过长、整章平均段长偏高（区分中/越字符比例）。 */
 function scanPacing(paras, out) {
-  const longLimit = 220;
+  const hasCjk = paras.some((p) => /[\u4e00-\u9fff]/.test(p.text));
+  const longLimit = hasCjk ? 220 : 650;
   for (const p of paras) {
     if (p.text.length > longLimit) {
       pushFinding(out, {
@@ -717,13 +724,14 @@ function scanPacing(paras, out) {
   }
   if (paras.length >= 6) {
     const avg = paras.reduce((n, p) => n + p.text.length, 0) / paras.length;
-    if (avg > 160) {
+    const avgLimit = hasCjk ? 160 : 480;
+    if (avg > avgLimit) {
       pushFinding(out, {
         rule_id: 'deterministic:avg-paragraph',
         severity: 'low',
         paragraph: null,
         excerpt: `平均 ${Math.round(avg)} 字/段`,
-        message: '全章平均段长偏长（参考线 160 字/段）',
+        message: `全章平均段长偏长（参考线 ${avgLimit} 字/段）`,
         suggestion: '考虑在情绪转折与对话密集处多分段，提升推进感。',
       });
     }
@@ -739,6 +747,7 @@ function scanChapterHook(paras, out) {
   EXPLAINED_HOOK_RE.lastIndex = 0;
   const hookish = /[？?]$/.test(tail.trim())
     || /(忽然|突然|就在这时|下一刻|门外|身后|脚步|声音|电话|消息|来信|短信|敲门|还没有|尚未|来不及)/.test(tail)
+    || /(?<![\p{L}\p{N}_])(?:đột nhiên|bất ngờ|ngay lúc đó|ngoài cửa|sau lưng|tiếng bước chân|chưa kịp|vẫn chưa|rốt cuộc|chợt|vừa dứt lời)(?![\p{L}\p{N}_])/iu.test(tail)
     || /(：「|："|——)$/.test(tail.trim())
     || explainedObjectHook;
   if (!hookish) {

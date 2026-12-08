@@ -97,7 +97,7 @@ export function compositionOf(workId, chapterId) {
  * 返回的 `text` 已按优先级带排好；`blocks` 是子块清单（供 manifest 的 scores/note 使用）。
  * 只包含**当前章节看得见**的条目——未来事实一个都不放（visibleOnly 兜底）。
  */
-export function storyStateLayerOf(comp, { maxChars = 4000 } = {}) {
+export function storyStateLayerOf(comp, { maxChars = 4000, priorityCharacterIds = null } = {}) {
   if (!comp) return { text: '', blocks: [], meta: {} };
   const visibleFacts = visibleOnly(comp.facts, comp.cursor);
   const projection = comp.projection;
@@ -124,7 +124,7 @@ export function storyStateLayerOf(comp, { maxChars = 4000 } = {}) {
       })
       .filter((line) => line !== '')
       .join('\n'),
-    knowledge: renderKnowledgeLines(comp),
+    knowledge: renderKnowledgeLines(comp, priorityCharacterIds),
     foreshadows: renderForeshadowLines(comp.derived),
     contract: comp.contract ? renderContractSection(comp.contract, { includeStyle: false }) : '',
     hard_rules: renderHardRules(comp),
@@ -154,14 +154,21 @@ export function storyStateLayerOf(comp, { maxChars = 4000 } = {}) {
   };
 }
 
-function renderKnowledgeLines(comp) {
+function renderKnowledgeLines(comp, priorityCharacterIds = null) {
   const lines = [];
   const byCharacter = new Map();
   for (const k of comp.knowledge) {
     if (!byCharacter.has(String(k.character_id))) byCharacter.set(String(k.character_id), []);
     byCharacter.get(String(k.character_id)).push(k);
   }
-  for (const [cid, rows] of byCharacter) {
+  const prioritySet = Array.isArray(priorityCharacterIds) && priorityCharacterIds.length
+    ? new Set(priorityCharacterIds.map((id) => String(id)))
+    : null;
+  const entries = [...byCharacter.entries()];
+  if (prioritySet) {
+    entries.sort((a, b) => (prioritySet.has(b[0]) ? 1 : 0) - (prioritySet.has(a[0]) ? 1 : 0));
+  }
+  for (const [cid, rows] of entries) {
     const name = rows[0].character_name || `#${cid}`;
     const view = knowledgeOf(rows, cid, comp.cursor);
     const parts = [];

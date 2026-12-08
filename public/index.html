@@ -1,21 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="vi">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Novel Studio · 小说创作工坊</title>
-  <script>
-    (() => {
-      try {
-        const saved = localStorage.getItem('ns_theme');
-        const mode = saved === 'light' || saved === 'dark' ? saved
-          : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-        document.documentElement.dataset.theme = mode;
-      } catch (_) {
-        document.documentElement.dataset.theme = 'light';
-      }
-    })();
-  </script>
+  <title>Nam Uyên Novel Studio · Xưởng Sáng Tác</title>
+  <script src="/theme-boot.js"></script>
   <link rel="stylesheet" href="/styles.css">
   <!-- 一键成书 · 独立全屏视图（AI 模式）样式：沿用 styles.css 的设计令牌。 -->
   <link rel="stylesheet" href="/one-click-book.css">
@@ -24,34 +13,34 @@
   <div id="app">
     <aside id="sidebar" class="sidebar collapsed">
       <div class="sidebar-head">
-        <button class="icon-btn" data-action="back-works" title="返回作品列表">🏠</button>
+        <button class="icon-btn" data-action="back-works" title="Về danh sách tác phẩm">🏠</button>
         <span class="sidebar-logo">📖</span>
-        <div class="sidebar-title" id="sidebar-title">Novel Studio</div>
+        <div class="sidebar-title" id="sidebar-title">Nam Uyên Studio</div>
       </div>
       <nav class="sidebar-nav" id="sidebar-nav">
-        <div class="nav-section-label" data-nav-section="global">工作台</div>
-        <button data-view="works" data-nav-section="global" title="管理你的所有小说项目（初始页默认显示）">📚 <span>我的作品</span></button>
-        <button data-view="ai-create" data-nav-section="global" title="没进作品时可用：AI 自动创建整本小说 / 创作工作台 / 任务历史 / AI 设置">✨ <span>AI 创作</span></button>
+        <div class="nav-section-label" data-nav-section="global">Bàn làm việc</div>
+        <button data-view="works" data-nav-section="global" title="Quản lý tất cả dự án truyện">📚 <span>Tác phẩm của tôi</span></button>
+        <button data-view="ai-create" data-nav-section="global" title="Tạo truyện AI, lịch sử tác vụ và cấu hình model">✨ <span>Sáng tác AI</span></button>
         <!-- 一键成书：作品内外都可用的独立全屏入口（不再只是右下角浮动面板）。 -->
-        <button data-view="one-click-book" data-nav-section="global" title="一次设置与授权后自动逐章成书（AI 模式）；作品内会先做完整性检测，完成后可预览与导出">⚡ <span>一键成书</span></button>
-        <button data-view="library" data-nav-section="global" title="跨作品共享的写作参考资料（方法 / 素材 / 范例）：先扫描预览、确认后才写入；资料不是本书事实，作品里还要单独打开开关">📎 <span>共享资料</span></button>
-        <div class="nav-section-label" data-nav-section="workspace">作品空间</div>
-        <button data-view="overview" data-nav-section="workspace" title="当前作品的数据统计：章节、设定词条、角色、剧情线">▦ <span>作品总览</span></button>
-        <button data-view="writing" data-nav-section="workspace" title="写正文的地方：左侧选章节，右侧写内容（自动保存）；切三栏可看参考面板">✍ <span>写作台</span></button>
-        <button data-view="settings" data-nav-section="workspace" title="设定集中管理：剧情线（按线索看）/ 大纲（按卷章看）/ 设定库 / 角色 / 长期记忆">▤ <span>故事设计</span></button>
-        <button data-view="ai-board" data-nav-section="workspace" title="故事状态、创作上下文、编辑规则、文风、分支和导入重建">◈ <span>故事状态与工具</span></button>
-        <div class="nav-section-label" data-nav-section="support">辅助与诊断</div>
-        <button data-view="thanks" data-nav-section="support" title="本工坊实际用到的开源组件、设计参考来源与许可核验记录">✦ <span>借鉴与致谢</span></button>
-        <button data-view="trace" data-nav-section="support" title="排查问题用：把每次操作跑了哪些代码、花了多久、调了什么 AI 录成可回看的调用链。正常写作可以无视">⌁ <span>运行追踪</span></button>
-        <button data-view="logs" data-nav-section="support" title="排查问题用：错误、慢操作、进程异常的记录。正常写作可以无视">≡ <span>日志</span></button>
+        <button data-view="one-click-book" data-nav-section="global" title="Viết tự động theo chương sau khi thiết lập và cấp quyền">⚡ <span>Viết tự động</span></button>
+        <button data-view="library" data-nav-section="global" title="Tài liệu tham khảo dùng chung giữa các tác phẩm">📎 <span>Tài liệu chung</span></button>
+        <div class="nav-section-label" data-nav-section="workspace">Không gian truyện</div>
+        <button data-view="overview" data-nav-section="workspace" title="Thống kê chương, mục thiết lập, nhân vật và tuyến truyện">▦ <span>Tổng quan</span></button>
+        <button data-view="writing" data-nav-section="workspace" title="Trình soạn thảo chương kèm bảng tham chiếu và kiểm tra">✍ <span>Bàn viết</span></button>
+        <button data-view="settings" data-nav-section="workspace" title="Tuyến truyện, dàn ý, kho thiết lập, nhân vật và ký ức dài hạn">▤ <span>Thiết kế thế giới</span></button>
+        <button data-view="ai-board" data-nav-section="workspace" title="Trạng thái thế giới, ngữ cảnh, luật biên tập và công cụ">◈ <span>Trạng thái &amp; Công cụ</span></button>
+        <div class="nav-section-label" data-nav-section="support">Hỗ trợ &amp; Chẩn đoán</div>
+        <button data-view="thanks" data-nav-section="support" title="Nguồn mở và giấy phép tham khảo">✦ <span>Nguồn tham khảo</span></button>
+        <button data-view="trace" data-nav-section="support" title="Ghi vết thao tác phục vụ gỡ lỗi">⌁ <span>Theo dõi chạy</span></button>
+        <button data-view="logs" data-nav-section="support" title="Nhật ký lỗi và hệ thống">≡ <span>Nhật ký</span></button>
       </nav>
       <!-- 左下角常驻入口：本工坊仓库地址（新标签页打开；侧栏折叠时随侧栏一起移出画面） -->
       <a class="sidebar-foot" href="https://github.com/bbaz123/novel-studio" target="_blank" rel="noopener noreferrer"
-        title="在 GitHub 上打开本工坊仓库：https://github.com/bbaz123/novel-studio"
-        aria-label="在 GitHub 上打开本工坊仓库（新标签页）">
+        title="Mở kho GitHub gốc: https://github.com/bbaz123/novel-studio"
+        aria-label="Mở kho GitHub (tab mới)">
         <span class="sidebar-foot-icon" aria-hidden="true">🐙</span>
         <span class="sidebar-foot-text">
-          <span class="sidebar-foot-label">GitHub 仓库</span>
+          <span class="sidebar-foot-label">Kho GitHub</span>
           <span class="sidebar-foot-url">bbaz123/novel-studio</span>
         </span>
       </a>
@@ -60,15 +49,15 @@
     <div class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <button class="icon-btn sidebar-toggle" id="sidebar-toggle" title="折叠/展开侧栏">◀</button>
-          <span class="topbar-title" id="topbar-title">Novel Studio</span>
+          <button class="icon-btn sidebar-toggle" id="sidebar-toggle" title="Thu gọn / Mở thanh bên">◀</button>
+          <span class="topbar-title" id="topbar-title">Nam Uyên Studio</span>
         </div>
         <div class="search-box">
-          <input type="search" id="global-search" placeholder="搜索章节 / 设定 / 角色…  Ctrl K 打开命令面板" autocomplete="off" aria-label="全局搜索">
+          <input type="search" id="global-search" placeholder="Tìm chương / thiết lập / nhân vật…  Ctrl K mở bảng lệnh" autocomplete="off" aria-label="Tìm kiếm toàn bộ">
           <div class="search-results" id="search-results" hidden></div>
         </div>
         <div class="topbar-context" id="topbar-context" aria-live="polite"></div>
-        <div class="topbar-right" id="topbar-right"><button class="btn small secondary" data-action="open-command-palette" title="打开命令面板（Ctrl/Cmd+K）">⌘ K</button></div>
+        <div class="topbar-right" id="topbar-right"><button class="btn small secondary" data-action="open-command-palette" title="Mở bảng lệnh (Ctrl/Cmd+K)">⌘ K</button></div>
       </header>
       <main id="content" class="content"></main>
     </div>
@@ -135,6 +124,8 @@
   <!-- 质量审计面板（dsh-novel-quality-auditor）：写作台一行状态 / 工作区抽屉 / 全部完成判定。
        缺了它时审计入口仍可发起（app.js 有兜底文案），但状态行与"全部完成"判定不可用。 -->
   <script src="/quality-audit-panel.js"></script>
+  <script src="/vi-i18n-dict.js"></script>
+  <script src="/vi-i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

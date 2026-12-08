@@ -8,9 +8,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { log, readableErrorMessage } from './logger.js';
 import { traceHarness, traceNow } from './debug-trace.js';
-import { EFFORTS, LONG_AI_TIMEOUT_MS } from './ai/policy.mjs';
+import { EFFORTS, KNOWN_DEEPSEEK_MODELS, LONG_AI_TIMEOUT_MS } from './ai/policy.mjs';
 import { harnessChildEnv, resolveTaskDshHome, taskHomeInfo } from './ai/harness-env.mjs';
-import { buildModelOverridePatch, resolveDefaultSelection, buildTaskArgs, promptFitsArgv, normalizeTaskPrompt, TASK_SETTINGS_PREFIX } from './ai/task-settings.mjs';
+import { DEFAULT_PROVIDER, buildModelOverridePatch, resolveDefaultSelection, buildTaskArgs, promptFitsArgv, normalizeTaskPrompt, TASK_SETTINGS_PREFIX } from './ai/task-settings.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -757,9 +757,11 @@ function materializeTaskSettings({ model, reasoningEffort }) {
       profilePatchYaml: readProfilePatch(),
       importedYaml,
     });
+    const isCustomGateway = selection.provider !== DEFAULT_PROVIDER && Boolean(selection.model);
+    const isPolicyDeepSeekFallback = KNOWN_DEEPSEEK_MODELS.includes(String(model || '').trim().toLowerCase());
     const content = buildModelOverridePatch({
       provider: selection.provider,
-      model: model || selection.model,
+      model: (isCustomGateway && isPolicyDeepSeekFallback ? selection.model : model) || selection.model,
       reasoningEffort: reasoningEffort || selection.reasoningEffort,
     });
     if (content == null) return null;
@@ -813,8 +815,8 @@ export async function runHarnessTaskWithProgress(prompt, options = {}, onChunk) 
 
   // 模型名/思考强度校验放在进入全局互斥之前：非法参数立刻失败，
   // 不必先排队等别人跑完。模型名同时防特殊字符破坏 settings.yaml 结构（HA-07）。
-  if (options.model && !/^[A-Za-z0-9._-]{1,64}$/.test(String(options.model))) {
-    throw new Error('非法模型名：仅允许字母/数字/点/下划线/连字符');
+  if (options.model && !/^[A-Za-z0-9._/:()@+-]{1,128}$/.test(String(options.model))) {
+    throw new Error('非法模型名：仅允许字母/数字/点/下划线/连字符/冒号/斜杠/括号/@/+');
   }
   const reasoningEffort = normalizeReasoningEffort(options.reasoningEffort);
   if (options.reasoningEffort && !reasoningEffort) {

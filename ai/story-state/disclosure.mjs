@@ -60,6 +60,11 @@ export function deriveDisclosure({
     chapterWritten.set(String(c.id), c.written !== false);
   }
   const all = facts.map((r) => normalizeFact(r));
+  const factByKey = new Map();
+  for (const f of all) {
+    const fk = factKeyOf(f);
+    if (fk && !factByKey.has(fk)) factByKey.set(fk, f);
+  }
   const indexOfEvidence = (f) => (f.chapter_id === null || f.chapter_id === undefined || !chapterIndex.has(String(f.chapter_id))
     ? null : chapterIndex.get(String(f.chapter_id)));
   const inWindow = (f) => f.effective_from <= ci && (f.effective_to === null || f.effective_to > ci);
@@ -101,13 +106,26 @@ export function deriveDisclosure({
     : characters.map((c) => c.id);
   const characterViews = charIds.map((id) => {
     const cid = String(id);
+    const charMeta = characters.find((c) => String(c.id) === cid) || {};
     const view = knowledgeOf(knowledge, id, { chapter_index: ci, scene_index: scene });
-    const rowsOf = (rows) => rows.map((k) => ({
-      id: k.id, fact_id: k.fact_id, fact_key: k.fact_key, state: k.state,
-      learned_chapter_index: k.learned_chapter_index, learned_scene_index: k.learned_scene_index,
-      story_time: k.story_time, note: k.note,
-      source: (all.find((f) => String(f.id) === String(k.fact_id)) ? 'explicit_fact' : 'explicit_key'),
-    }));
+    const rowsOf = (rows) => rows.map((k) => {
+      const fkNorm = k.fact_key ? String(k.fact_key).trim().replace(/\s+/g, ' ').toLowerCase() : '';
+      const byId = k.fact_id != null ? all.find((f) => String(f.id) === String(k.fact_id)) : null;
+      const byKey = !byId && fkNorm ? factByKey.get(fkNorm) : null;
+      const matched = byId || (byKey && !isDead(byKey) && byKey.scope !== 'AUTHOR_KNOWLEDGE' ? byKey : null);
+      return {
+        id: k.id,
+        fact_id: k.fact_id ?? (matched ? matched.id : null),
+        fact_key: k.fact_key,
+        state: k.state,
+        label: matched ? factLabelOf(matched) : null,
+        learned_chapter_index: k.learned_chapter_index,
+        learned_scene_index: k.learned_scene_index,
+        story_time: k.story_time,
+        note: k.note,
+        source: byId ? 'explicit_fact' : (matched ? 'explicit_key_matched' : 'explicit_key'),
+      };
+    });
     const holderFacts = all.filter((f) => !isDead(f) && f.status !== 'planned' && f.state === 'known'
       && f.scope === 'CHARACTER_KNOWLEDGE' && String(f.holder_id) === cid && inWindow(f) && hasEvidence(f));
     const explicitKnown = rowsOf(view.known);
@@ -124,7 +142,8 @@ export function deriveDisclosure({
     ];
     return {
       character_id: id,
-      name: (characters.find((c) => String(c.id) === cid) || {}).name || `#${id}`,
+      name: charMeta.name || `#${id}`,
+      is_future: Boolean(charMeta.is_future),
       known: [...holderKnown, ...explicitKnown],
       known_ids: knownIds,
       holder_known_ids: holderKnown.map((x) => x.fact_id),

@@ -89,6 +89,7 @@ const state = {
   refPreview: localStorage.getItem('ns_ref_preview') === '1',
   outlineMode: localStorage.getItem('ns_outline_mode') || 'mind',
   settingsTab: 'terms',
+  termsMode: localStorage.getItem('ns_terms_mode') || 'world',
   aiTab: 'ai',
   aiCreateHomeTab: localStorage.getItem('ns_ai_create_tab') || 'auto',
   // T6：章末状态面板（编辑器正文下方；真实后端时态状态，不进入正文与字数统计）
@@ -113,9 +114,27 @@ const state = {
   backfillRunner: null,        // 离线测试/探针注入点：生产环境不设置（设置后不会真实调用模型）
   currentChapterId: null,
   currentTermId: null,
+  currentWorldEntryId: null,
   currentCharacterId: null,
   currentPlotlineId: null,
   currentCategoryId: 'all',
+  worldQuery: '',
+  worldFilter: 'all',
+  worldSort: 'priority',
+  termQuery: '',
+  characterQuery: '',
+  characterTagFilter: '',
+  charScopeFilter: 'all',
+  charSceneIds: [],
+  charSceneChapterId: null,
+  plotQuery: '',
+  plotKindFilter: 'all',
+  plotVolumeFilter: 'all',
+  plotChapterQuery: '',
+  outlineQuery: '',
+  outlineStatusFilter: 'all',
+  outlinePlotFilter: 'all',
+  outlineCollapsedVols: {},
   searchTimer: null,
   editorSaveTimer: null,
   editorSaveSnapshot: null, // F-01：自动保存的内容快照，切章/切视图时 flushSave 直接落盘
@@ -469,18 +488,28 @@ function recallPercent(score) {
   return Math.round(n <= 1 ? n * 100 : n);
 }
 
-// D5：剧情线标题展示时剥离与 kind 重复的“主线：/支线：”前缀（兼容旧数据里已带前缀的标题）
+// D5：剧情线标题展示时剥离与 kind 重复的“主线：/支线：/Tuyến chính:/Tuyến phụ:”前缀（兼容旧数据里已带前缀的标题）
 function plotlineDisplayTitle(p) {
-  return String(p?.title || '').replace(/^(?:主线|支线)\s*[:：]\s*/, '').trim() || '未命名';
+  return String(p?.title || '').replace(/^(?:主线|支线|Tuyến chính|Tuyến phụ)\s*[:：]\s*/i, '').trim() || 'Chưa đặt tên';
 }
 
 // F-44：记录最近 toast 用于短时间去重（同文案 3 秒内只弹一次）。
 let toastRecent = [];
 
+function viText(s) {
+  const txt = String(s ?? '');
+  try {
+    if (typeof window !== 'undefined' && window.NovelViI18n && window.NovelViI18n.getLang?.() === 'vi') {
+      return window.NovelViI18n.translateString(txt);
+    }
+  } catch (_) { /* ignore */ }
+  return txt;
+}
+
 function toast(message, type = '') {
   // D6/D14：压缩空白、限制长度，避免多行堆栈/超长文案直接糊到用户脸上；
   // 时长随内容长度缩放（最少 3 秒、最多 9 秒），完整内容放 title 悬停查看。
-  const full = String(message ?? '').replace(/\s+/g, ' ').trim();
+  const full = viText(String(message ?? '').replace(/\s+/g, ' ').trim());
   const now = Date.now();
   toastRecent = toastRecent.filter((x) => now - x.time < 3000);
   if (toastRecent.some((x) => x.full === full)) return; // F-44：相同 message 短时间去重
@@ -516,12 +545,12 @@ const HELP_TEXT = {
       + '设置只影响 AI 写作时喂给模型的素材，不影响你的正文和作品数据。'
   },
   chapter_note: {
-    title: '章节作者注',
-    body: '只对本章生效的写作指示（例如"这一章节奏要快，别写景"）。它会随本章的上下文一起交给 AI，不写也不影响使用；跨章通用的要求请写在"作品作者注"里。'
+    title: 'Ghi chú tác giả cho chương',
+    body: 'Chỉ dẫn viết riêng cho chương hiện tại (ví dụ: "Chương này nhịp nhanh, hạn chế tả cảnh"). Sẽ đi kèm ngữ cảnh khi AI viết chương này; không viết cũng không ảnh hưởng.'
   },
   work_note: {
-    title: '作品作者注',
-    body: '整本书通用的写作指示（例如"全程第一人称、不用网络流行语"）。每一章的 AI 写作都会带上它。'
+    title: 'Ghi chú tác giả toàn truyện',
+    body: 'Chỉ dẫn viết chung cho cả tác phẩm (ví dụ: "Toàn truyện dùng ngôi thứ ba, lời văn tiết chế"). Mọi chương khi AI viết đều tham chiếu ghi chú này.'
   },
   author_style: {
     title: '作者样文与文风档案',
@@ -597,48 +626,48 @@ const HELP_TEXT = {
       + '资料层按作品开关（默认关闭）；删除默认只「标记缺失」，你确认后才同时删记忆库文件与登记行。开关 / 导入 / 删除都是作者动作，模型侧一律 403。'
   },
   plotline: {
-    title: '剧情线',
-    body: '按"故事里的一条线"来组织章节：主线一条、支线若干。看的是"这条线走到哪了"。适合追踪多线并行、谁和谁的故事在推进。'
+    title: 'Tuyến truyện',
+    body: 'Tổ chức các chương theo từng mạch diễn biến: một tuyến chính và nhiều tuyến phụ, giúp theo dõi mạch truyện nào đang đi đến đâu.'
   },
   outline: {
-    title: '大纲',
-    body: '把卷、章、剧情线摆成一棵树（思维导图），看的是"整本书的结构长什么样"。'
+    title: 'Dàn ý',
+    body: 'Sắp xếp quyển, chương và tuyến truyện thành sơ đồ cây để nhìn rõ cấu trúc toàn bộ tác phẩm.'
   },
   plotline_vs_outline: {
     title: '剧情线和大纲是什么关系？',
     body: '两者是同一批章节的两种看法，不是两套数据：剧情线 = 按"线索"横着看（这条线走到哪了），大纲 = 按"卷/章"竖着看（整本书的结构）。同一章可以既属于某条剧情线、又挂在某个卷下。改一边不会丢另一边。'
   },
   long_memory: {
-    title: '长期记忆（故事摘要）',
-    body: '写给 AI 看的"前情提要"：已经发生过什么、人物状态变成什么样。写新章节时 AI 会参考它。它可以由你手写，也可以让 AI 起草或自动压缩旧章节。'
+    title: 'Ký ức dài hạn (Tóm tắt cốt truyện)',
+    body: 'Bản tóm tắt những gì đã xảy ra và biến chuyển nhân vật để AI không quên khi viết các chương sau. Bạn có thể tự viết, nhờ AI soạn hoặc nén bớt khi quá dài.'
   },
   event_ledger: {
-    title: '事件账本 / 伏笔',
-    body: '按时间记的事件流水：谁在哪一章做了什么。伏笔是其中的特殊事件，可以标"已埋下 / 已回收"，用来防止写着写着忘了收。它和长期记忆的分工：账本是明细，长期记忆是提炼后的摘要。'
+    title: 'Nhật ký sự kiện & Chi tiết cài cắm',
+    body: 'Ghi nhận ai làm gì ở chương nào theo dòng thời gian. Các chi tiết cài cắm (phục bút) được đánh dấu trạng thái để tránh viết quên thu hồi.'
   },
   blueprint: {
-    title: '章节蓝图',
-    body: 'AI 动笔前先跟你确认的一份"本章要写什么"的计划（场景、出场人物、要达到的效果）。确认后 AI 才按它成文，避免一次性跑偏整章。'
+    title: 'Dàn ý chi tiết chương',
+    body: 'Bản kế hoạch cảnh, nhân vật xuất hiện và nút thắt để bạn duyệt trước khi AI viết thành văn, giúp câu chuyện không đi chệch hướng.'
   },
   redline: {
-    title: '红线（反 AI 腔规则）',
-    body: '你设定的禁用表达/句式清单。AI 成文后会自动扫一遍并报告命中，是确定性的检查，不依赖模型自觉。'
+    title: 'Quy tắc cấm (Chống văn phong AI)',
+    body: 'Danh sách câu sáo rỗng và cấu trúc văn không mong muốn. Hệ thống quét xác định sau khi AI viết xong để kiểm tra tự động.'
   },
   context_preview: {
-    title: '上下文',
-    body: 'AI 这次动笔前"实际看到的全部资料"。本工具会按用途分层装配（设定 / 角色 / 伏笔 / 语义召回…），并给出预算与裁剪清单——命中与相关度都能在这里核对。'
+    title: 'Ngữ cảnh gửi AI',
+    body: 'Toàn bộ dữ liệu thực tế AI sẽ nhìn thấy ở lượt viết này, phân tách rõ theo từng lớp thiết lập, nhân vật, chi tiết cài cắm và truy xuất ngữ nghĩa.'
   },
   direct_channel: {
-    title: '直连通道',
-    body: '直接调用你在 AI 设置里配置的模型 API，秒级响应。润色、扩写、细纲、性格校对这类单轮短任务走它。'
+    title: 'Kênh gọi trực tiếp',
+    body: 'Gọi thẳng API mô hình AI bạn đang chọn với độ trễ thấp, phù hợp cho chuốt câu, viết mở rộng và gợi ý nhanh.'
   },
   slow_channel: {
-    title: '慢通道（走创作内核）',
-    body: '通过 DeepSeek Harness（dsh）跑的多阶段创作任务：会读角色卡、世界观、红线，先出蓝图再成文。较慢，但更完整。需要在「本地创作内核」卡里配好 dsh。'
+    title: 'Kênh xử lý sâu (DSH)',
+    body: 'Tác vụ viết nhiều bước qua DeepSeek Harness (đọc thẻ nhân vật, thế giới quan, quy tắc cấm rồi lập dàn ý trước khi viết).'
   },
   openviking: {
-    title: 'OpenViking 记忆库',
-    body: '一个可选的本地记忆服务：把作品数据向量化，让 AI 能"语义召回"很久以前写过的设定与情节。不装、不开都不影响手动写作，AI 写作也只是少一层召回。'
+    title: 'Kho nhớ ngữ nghĩa OpenViking',
+    body: 'Dịch vụ lập chỉ mục vector cục bộ giúp AI truy xuất lại thiết lập và tình tiết cũ theo ngữ nghĩa. Không bật vẫn viết tay và dùng AI bình thường.'
   },
   openviking_key: {
     title: '这里的 Key 是什么？',
@@ -743,8 +772,8 @@ function enhanceModalGenFill() {
   btn.className = 'btn secondary';
   btn.dataset.action = 'gen-fill';
   btn.dataset.kind = kind;
-  btn.textContent = '✨ AI 填充';
-  btn.title = 'AI 先提问澄清后生成并回填该表单，可再修改后保存';
+  btn.textContent = '✨ AI Điền gợi ý';
+  btn.title = 'AI hỏi làm rõ ngắn rồi tự điền biểu mẫu để bạn chỉnh sửa trước khi lưu';
   foot.insertBefore(btn, saveBtn);
 }
 
@@ -958,7 +987,13 @@ function upsertState(key, row) {
 // 字数统计统一按“纯文本”口径：HTML 先剥标签再统计，与保存提示的 editor.innerText 一致（D1）。
 // 避免正文含格式（加粗/H2/引用）时出现“保存说 298、加载变 431”的跳变。
 function wordCount(text = '') {
-  return stripHtml(text).replace(/\s/g, '').length;
+  const plain = stripHtml(text).trim();
+  if (!plain) return 0;
+  // Đồng bộ khẩu độ với plainLen (ai/continuity-guard.mjs): tiếng Việt đếm từ theo khoảng trắng, CJK giữ đếm ký tự.
+  if (!/[\u4e00-\u9fff]/.test(plain) && /\s/.test(plain)) {
+    return plain.split(/\s+/).length;
+  }
+  return plain.replace(/\s/g, '').length;
 }
 
 /**
@@ -1110,11 +1145,11 @@ function formatWorkTime(ts) {
 }
 
 function workStatusLabel(work, meta) {
-  if (meta?.status === 'error') return { label: '信息暂不可用', cls: 'quiet' };
+  if (meta?.status === 'error') return { label: 'Chưa lấy được thông tin', cls: 'quiet' };
   const count = Number(meta?.chapters);
-  if (!Number.isFinite(count)) return { label: '信息暂不可用', cls: 'quiet' };
-  if (!(Number(meta?.words) > 0)) return { label: '尚未动笔', cls: 'quiet' };
-  return { label: '已有正文', cls: 'active' };
+  if (!Number.isFinite(count)) return { label: 'Chưa lấy được thông tin', cls: 'quiet' };
+  if (!(Number(meta?.words) > 0)) return { label: 'Chưa có nội dung', cls: 'quiet' };
+  return { label: 'Đang viết', cls: 'active' };
 }
 
 async function loadWorkData(force = false) {
@@ -1843,41 +1878,41 @@ const TRACE_MAX_CLIENT_NODES = 120; // 单次操作的前端节点上限（与�
 
 // 操作语义名映射：把 data-action 翻成一眼能懂的业务名（第 8 题：按业务动作归并）。
 const TRACE_ACTION_LABELS = {
-  'go-view': '切换视图',
-  'back-works': '返回作品列表',
-  'board-tab': '切换板块',
+  'go-view': 'Chuyển trang',
+  'back-works': 'Về danh sách tác phẩm',
+  'board-tab': 'Chuyển thẻ',
   'save-chapter': '保存本章',
-  'save-work': '保存作品',
-  'save-term': '保存设定词条',
-  'save-character': '保存角色',
-  'save-plotline': '保存剧情线',
-  'save-volume': '保存分卷',
-  'save-category': '保存分类',
-  'save-world-entry': '保存世界观词条',
-  'save-relation': '保存人物关系',
-  'save-api-config': '保存模型配置',
-  'test-api-config': '测试模型连接',
-  'set-active-config': '切换当前模型配置',
-  'new-chapter': '新建章节',
-  'delete-chapter': '删除章节',
-  'delete-work': '删除作品',
-  'ai-write': 'AI 写本章',
-  'ai-write-stream': 'AI 写本章',
-  'ai-polish': 'AI 润色',
-  'ai-expand': 'AI 扩写',
-  'ai-outline': 'AI 生成大纲',
-  'ai-consistency': 'AI 一致性核对',
-  'ai-personality': 'AI 生成角色设定',
-  'ai-generate-novel': 'AI 自动创建小说',
-  'install-demo': '导入示例小说',
-  'remove-demo': '删除示例小说',
-  'global-search': '全局搜索',
-  'chapter-save': '保存章节正文',
-  'save-memory': '保存长期记忆',
-  'compress-memory': '压缩长期记忆',
-  'import-work': '导入作品',
-  'export-work': '导出作品',
-  'shutdown-server': '关闭服务'
+  'save-work': 'Lưu tác phẩm',
+  'save-term': 'Lưu thuật ngữ',
+  'save-character': 'Lưu nhân vật',
+  'save-plotline': 'Lưu tuyến truyện',
+  'save-volume': 'Lưu quyển',
+  'save-category': 'Lưu nhóm danh mục',
+  'save-world-entry': 'Lưu thế giới quan',
+  'save-relation': 'Lưu quan hệ',
+  'save-api-config': 'Lưu cấu hình AI',
+  'test-api-config': 'Kiểm tra kết nối AI',
+  'set-active-config': 'Chọn cấu hình mặc định',
+  'new-chapter': 'Tạo chương mới',
+  'delete-chapter': 'Xóa chương',
+  'delete-work': 'Xóa tác phẩm',
+  'ai-write': 'AI viết chương',
+  'ai-write-stream': 'AI viết chương',
+  'ai-polish': 'AI chuốt câu',
+  'ai-expand': 'AI viết mở rộng',
+  'ai-outline': 'AI lập dàn ý',
+  'ai-consistency': 'AI rà soát nhất quán',
+  'ai-personality': 'AI kiểm tra tính cách',
+  'ai-generate-novel': 'AI tạo truyện tự động',
+  'install-demo': 'Nạp truyện mẫu',
+  'remove-demo': 'Xóa truyện mẫu',
+  'global-search': 'Tìm kiếm toàn cục',
+  'chapter-save': 'Lưu nội dung chương',
+  'save-memory': 'Lưu ký ức dài hạn',
+  'compress-memory': 'Nén ký ức dài hạn',
+  'import-work': 'Nhập tác phẩm',
+  'export-work': 'Xuất tác phẩm',
+  'shutdown-server': 'Tắt máy chủ'
 };
 
 function traceActionLabel(action, el) {
@@ -2713,19 +2748,19 @@ async function renderWorks() {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">我的作品</h1>
-        <div class="page-sub">最近编辑的作品排在前面，快速回到最近编辑章节继续写作</div>
+        <h1 class="page-title">Tác phẩm của tôi</h1>
+        <div class="page-sub">Các truyện sửa gần đây được xếp lên đầu để bạn viết tiếp ngay</div>
       </div>
       <div class="page-actions">
-        <input id="works-filter" class="works-filter" type="search" placeholder="筛选作品…" value="${esc(state.worksQuery)}" aria-label="筛选作品">
-        <button class="btn secondary" data-action="import-work">📥 导入作品</button>
-        <button class="btn" data-action="new-work">＋ 新建作品</button>
+        <input id="works-filter" class="works-filter" type="search" placeholder="Lọc nhanh tác phẩm…" value="${esc(state.worksQuery)}" aria-label="Lọc nhanh tác phẩm">
+        <button class="btn secondary" data-action="import-work">📥 Nhập truyện</button>
+        <button class="btn" data-action="new-work">＋ Tạo tác phẩm mới</button>
       </div>
       <input type="file" id="import-file" accept=".txt,.md,.epub" hidden>
     </div>
     ${visibleWorks.length ? '' : demoWorkId
-      ? '<div class="empty">还没有你自己的作品：《雾都缝匠》是下方示例数据，可直接打开体验；点击右上角“新建作品”或在左侧「✨ AI 创作」用 AI 一键生成，开始你自己的创作。</div>'
-      : '<div class="empty">还没有作品：可点击右上角“新建作品”手动创建，或在左侧「✨ AI 创作」用 AI 一键生成，也可导入下方示例小说体验。</div>'}
+      ? '<div class="empty">Bạn chưa có tác phẩm riêng nào: «Vụ Đô Khâu Ký (Mẫu)» ở bên dưới là dữ liệu dùng thử; bạn có thể bấm «＋ Tạo tác phẩm mới» ở góc trên phải hoặc dùng «✨ AI Sáng tác» ở thanh bên trái để khởi tạo ngay.</div>'
+      : '<div class="empty">Chưa có tác phẩm nào: bấm «＋ Tạo tác phẩm mới» ở góc trên phải để tự tạo, dùng «✨ AI Sáng tác» ở thanh bên trái, hoặc nạp tiểu thuyết mẫu bên dưới.</div>'}
     ${sortedWorks.length ? `<div class="works-grid">
       ${sortedWorks.map((w, index) => {
         const meta = state.workMeta.get(Number(w.id)) || {};
@@ -2738,19 +2773,19 @@ async function renderWorks() {
               <span class="work-status ${esc(status.cls)}">${esc(status.label)}</span>
               <span class="muted work-updated">${esc(formatWorkTime(w.updated_at || w.created_at))}</span>
             </div>
-            <button class="work-card-main" data-action="open-work" data-id="${w.id}" aria-label="打开《${esc(w.title)}》">
+            <button class="work-card-main" data-action="open-work" data-id="${w.id}" aria-label="Mở «${esc(w.title)}»">
               <h2 class="work-card-title">${esc(w.title)}</h2>
-              <div class="desc">${esc(w.description || '暂无简介')}</div>
+              <div class="desc">${esc(w.description || 'Chưa có giới thiệu')}</div>
             </button>
             <div class="work-meta-row">
-              <span>章节 <b>${Number.isFinite(Number(meta.chapters)) ? esc(meta.chapters) : '—'}</b></span>
-              <span>字数 <b>${Number.isFinite(Number(meta.words)) ? esc(Number(meta.words).toLocaleString()) : '—'}</b></span>
+              <span>Số chương <b>${Number.isFinite(Number(meta.chapters)) ? esc(meta.chapters) : '—'}</b></span>
+              <span>Số từ <b>${Number.isFinite(Number(meta.words)) ? esc(Number(meta.words).toLocaleString('vi-VN')) : '—'}</b></span>
             </div>
-            <div class="work-recent"><span class="muted">最近编辑章节</span><b>${esc(meta.recentTitle || (meta.status === 'error' ? '信息暂不可用' : '尚未开始写作'))}</b></div>
+            <div class="work-recent"><span class="muted">Chương sửa gần nhất</span><b>${esc(meta.recentTitle || (meta.status === 'error' ? 'Chưa lấy được thông tin' : 'Chưa bắt đầu viết'))}</b></div>
             <div class="work-card-actions">
-              <button class="btn" data-action="continue-work" data-id="${w.id}">${meta.recentId ? '继续写作' : '打开作品'}</button>
-              <button class="btn small secondary" data-action="edit-work" data-id="${w.id}">编辑</button>
-              <button class="btn small danger" data-action="delete-work" data-id="${w.id}">删除</button>
+              <button class="btn" data-action="continue-work" data-id="${w.id}">${meta.recentId ? 'Viết tiếp' : 'Mở truyện'}</button>
+              <button class="btn small secondary" data-action="edit-work" data-id="${w.id}">Sửa</button>
+              <button class="btn small danger" data-action="delete-work" data-id="${w.id}">Xóa</button>
             </div>
           </div>
         </article>`;
@@ -2758,26 +2793,26 @@ async function renderWorks() {
     </div>` : ''}
     <div class="card mt-12">
       <div class="card-head">
-        <span class="card-title">🧪 示例小说</span>
-        <span class="muted" style="font-size:12px">演示 dsh 创作内核：世界观词条激活 / 角色卡 / 长期记忆 / 事件账本 / 反 AI 腔红线</span>
+        <span class="card-title">🧪 Tiểu thuyết mẫu</span>
+        <span class="muted" style="font-size:12px">Trải nghiệm đầy đủ lõi DSH: kích hoạt thế giới quan, thẻ nhân vật, ký ức dài hạn, sổ sự kiện & quy tắc viết</span>
       </div>
-      <div class="muted">《雾都缝匠》：织忆师沈砚的都市奇幻（2 卷 3 线 6 章：前 4 章含正文、后 2 章留空可续写；4 张角色卡、5 条世界观词条、伏笔与状态事件）。可随时删除。</div>
+      <div class="muted">Bộ dữ liệu mẫu dùng thử gồm 2 quyển, 3 tuyến truyện, 6 chương (4 chương đã có nội dung, 2 chương trống để viết thử), 4 thẻ nhân vật và 5 mục thế giới quan. Có thể xóa bất cứ lúc nào.</div>
       <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
         ${demoExists
           ? `
-            <button class="btn" data-action="demo-open" data-id="${demo.work_id}">打开《雾都缝匠》</button>
-            <button class="btn small secondary" data-action="demo-reinstall" title="删除后重新导入，覆盖示例数据">重新导入</button>
-            <button class="btn small danger" data-action="demo-remove">删除示例数据</button>`
-          : `<button class="btn" data-action="demo-install">✨ 一键导入示例小说《雾都缝匠》</button>`}
+            <button class="btn" data-action="demo-open" data-id="${demo.work_id}">Mở tiểu thuyết mẫu</button>
+            <button class="btn small secondary" data-action="demo-reinstall" title="Xóa bản mẫu cũ và nạp lại từ đầu">Nạp lại</button>
+            <button class="btn small danger" data-action="demo-remove">Xóa dữ liệu mẫu</button>`
+          : `<button class="btn" data-action="demo-install">✨ Nạp tiểu thuyết mẫu để dùng thử</button>`}
       </div>
     </div>
     <div class="card mt-12">
       <div class="card-head">
-        <span class="card-title">🙏 借鉴与致谢</span>
-        <span class="muted" style="font-size:12px">实际运行组件与设计参考的来源、作用、许可核验记录</span>
+        <span class="card-title">🙏 Tham khảo & Ghi công</span>
+        <span class="muted" style="font-size:12px">Nguồn thành phần đang chạy, phương pháp thiết kế tham khảo và ghi chú giấy phép</span>
       </div>
-      <div class="muted">本工坊实际运行的开源组件（DeepSeek Harness / OpenViking / 本地向量模型）、设计 / 方法参考来源，以及确实随仓库分发的资产。只写真实关系，不显示会过期的人气计数，也不暗示官方合作或背书。</div>
-      <div style="margin-top:10px"><button class="btn small secondary" data-action="go-view" data-view="thanks">查看详情</button></div>
+      <div class="muted">Liệt kê minh bạch các thành phần mã nguồn mở đang vận hành (DeepSeek Harness, OpenViking, mô hình nhúng cục bộ) và các dự án tham khảo kiến trúc trong repo.</div>
+      <div style="margin-top:10px"><button class="btn small secondary" data-action="go-view" data-view="thanks">Xem chi tiết</button></div>
     </div>`;
 }
 
@@ -2922,22 +2957,42 @@ function renderThanks(content) {
 
 // ---------- 合并板块：小说设定 ----------
 const SETTINGS_TABS = [
-  ['plot', '🛤️ 剧情线'],
-  ['outline', '📋 大纲'],
-  ['terms', '📚 设定库'],
-  ['characters', '👥 角色'],
-  ['memory', '🧠 长期记忆']
+  ['plot', '🛤️ Tuyến truyện'],
+  ['outline', '📋 Dàn ý'],
+  ['terms', '📚 Thiết lập & Thế giới quan'],
+  ['characters', '👥 Nhân vật'],
+  ['memory', '🧠 Ký ức dài hạn']
 ];
 
 async function renderSettingsBoard(content, tab) {
   if (!SETTINGS_VIEWS.includes(tab)) tab = 'terms';
+  if (state.settingsLoadedWorkId !== state.workId) {
+    state.settingsLoadedWorkId = state.workId;
+    state.currentWorldEntryId = null;
+    state.worldQuery = '';
+    state.termQuery = '';
+    state.characterQuery = '';
+    state.characterTagFilter = '';
+    state.charScopeFilter = 'all';
+    state.charSceneIds = [];
+    state.charSceneChapterId = null;
+    state.plotQuery = '';
+    state.plotKindFilter = 'all';
+    state.plotVolumeFilter = 'all';
+    state.plotChapterQuery = '';
+    state.outlineQuery = '';
+    state.outlineStatusFilter = 'all';
+    state.outlinePlotFilter = 'all';
+    state.outlineCollapsedVols = {};
+    state.storyStateChapterId = null;
+  }
   state.settingsTab = tab;
   state.view = 'settings';
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">📘 小说设定</h1>
-        <div class="page-sub">剧情线、大纲、设定、角色与长期记忆都在这里集中管理</div>
+        <h1 class="page-title">📘 Thiết lập thế giới</h1>
+        <div class="page-sub">Quản lý tập trung Tuyến truyện, Dàn ý, Kho thiết lập & Thế giới quan, Hồ sơ nhân vật và Ký ức dài hạn</div>
         ${fieldHelp('plotline_vs_outline')}
       </div>
     </div>
@@ -2960,13 +3015,13 @@ async function renderSettingsBoard(content, tab) {
 // 每页有稳定 route key、独立 load / render / 空态 / 错误态，刷新（sessionStorage）后回到原页；
 // 旧路由键 `st` 保留为「创作上下文」的兼容别名（旧会话、旧链接、旧帮助锚点不失效）。
 const AI_TABS = [
-  ['ai', '⚙️ AI 设置'],
+  ['ai', '⚙️ Thiết lập AI'],
   ['st', '🧩 创作上下文'],
-  ['rules', '📐 编辑规则'],
-  ['style', '🖋️ 作者样文与文风'],
-  ['story-state', '🧭 故事状态与披露'],
-  ['branch', '🌿 剧情分支沙盘'],
-  ['rebuild', '📥 导入后重建']
+  ['rules', '📐 Quy tắc biên tập'],
+  ['style', '🖋️ Văn mẫu & Văn phong'],
+  ['story-state', '🧭 Trạng thái truyện & Tiết lộ'],
+  ['branch', '🌿 Thử nghiệm nhánh cốt truyện'],
+  ['rebuild', '📥 Dựng lại dữ liệu sau nhập']
 ];
 const AI_BOARD_TABS = AI_TABS.map(([key]) => key);
 
@@ -2977,8 +3032,8 @@ async function renderAIBoard(content, tab) {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">🤖 AI创造板块</h1>
-        <div class="page-sub">各页面独立加载：打开一页不会连带读取其余页面</div>
+        <h1 class="page-title">🤖 Công cụ & Ngữ cảnh AI</h1>
+        <div class="page-sub">Mỗi mục tải dữ liệu độc lập, mở trang nào chỉ đọc dữ liệu của trang đó</div>
       </div>
     </div>
     <div class="board-tabs">
@@ -3033,94 +3088,182 @@ async function renderOverview(content) {
     <div class="page-head">
       <div>
         <h1 class="page-title">${esc(state.work.title)}</h1>
-        <div class="page-sub">${esc(state.work.description || '暂无简介')}</div>
+        <div class="page-sub">${esc(state.work.description || 'Chưa có mô tả tác phẩm')}</div>
       </div>
       <div class="page-actions">
-        <button class="btn secondary" data-action="export-work-txt" title="整书导出为 TXT">📤 TXT</button>
-        <button class="btn secondary" data-action="export-work-md" title="整书导出为 Markdown">📤 MD</button>
-        <button class="btn secondary" data-action="batch-generate">⚡ 批量生成</button>
-        <button class="btn secondary" data-action="edit-work" data-id="${workId}">编辑信息</button>
-        <button class="btn danger" data-action="delete-work" data-id="${workId}">删除作品</button>
-        <button class="btn" data-action="new-chapter">＋ 新建章节</button>
+        <button class="btn secondary" data-action="export-work-txt" title="Xuất toàn bộ tác phẩm ra tệp TXT">📤 TXT</button>
+        <button class="btn secondary" data-action="export-work-md" title="Xuất toàn bộ tác phẩm ra tệp Markdown">📤 MD</button>
+        <button class="btn secondary" data-action="batch-generate">⚡ Tạo hàng loạt</button>
+        <button class="btn secondary" data-action="edit-work" data-id="${workId}">Sửa thông tin</button>
+        <button class="btn danger" data-action="delete-work" data-id="${workId}">Xóa tác phẩm</button>
+        <button class="btn" data-action="new-chapter">＋ Tạo chương mới</button>
       </div>
     </div>
     <div class="grid cols-4 mb-12">
-      <div class="card stat-card"><div class="num">${stats.chapters ?? 0}</div><div class="label">章节/场景</div></div>
-      <div class="card stat-card"><div class="num">${stats.terms ?? 0}</div><div class="label">设定词条</div></div>
-      <div class="card stat-card"><div class="num">${stats.characters ?? 0}</div><div class="label">角色</div></div>
-      <div class="card stat-card"><div class="num">${stats.plotlines ?? 0}</div><div class="label">剧情线</div></div>
+      <div class="card stat-card"><div class="num">${stats.chapters ?? 0}</div><div class="label">Chương / Cảnh</div></div>
+      <div class="card stat-card"><div class="num">${stats.terms ?? 0}</div><div class="label">Thuật ngữ thiết lập</div></div>
+      <div class="card stat-card"><div class="num">${stats.characters ?? 0}</div><div class="label">Nhân vật</div></div>
+      <div class="card stat-card"><div class="num">${stats.plotlines ?? 0}</div><div class="label">Tuyến truyện</div></div>
     </div>
     <div class="grid cols-2">
       <div class="card">
-        <div class="card-head"><span class="card-title">剧情线</span><button class="btn small secondary" data-action="go-view" data-view="plot">管理</button></div>
-        <div class="muted">主线：${mainPlotlines.map((p) => esc(plotlineDisplayTitle(p))).join('、') || '未设置'}</div>
-        <div class="muted mt-8">支线：${sidePlotlines.map((p) => esc(plotlineDisplayTitle(p))).join('、') || '未设置'}</div>
+        <div class="card-head"><span class="card-title">Tuyến truyện</span><button class="btn small secondary" data-action="go-view" data-view="plot">Quản lý</button></div>
+        <div class="muted">Tuyến chính: ${mainPlotlines.map((p) => esc(plotlineDisplayTitle(p))).join(', ') || 'Chưa thiết lập'}</div>
+        <div class="muted mt-8">Tuyến phụ: ${sidePlotlines.map((p) => esc(plotlineDisplayTitle(p))).join(', ') || 'Chưa thiết lập'}</div>
       </div>
       <div class="card">
-        <div class="card-head"><span class="card-title">最近更新</span><button class="btn small secondary" data-action="go-view" data-view="writing">去写作</button></div>
-        ${recentChapters.length ? recentChapters.map((c) => `<div class="tree-item" data-action="open-chapter" data-id="${c.id}">${esc(c.title)}</div>`).join('') : '<div class="muted">暂无正文</div>'}
+        <div class="card-head"><span class="card-title">Cập nhật gần đây</span><button class="btn small secondary" data-action="go-view" data-view="writing">Vào bàn viết</button></div>
+        ${recentChapters.length ? recentChapters.map((c) => `<div class="tree-item" data-action="open-chapter" data-id="${c.id}">${esc(c.title)}</div>`).join('') : '<div class="muted">Chưa có chương nào</div>'}
       </div>
     </div>`;
 }
 
 // ---------- plot view ----------
+function filterPlotlinesList() {
+  const q = (state.plotQuery || '').trim().toLowerCase();
+  const kf = state.plotKindFilter || 'all';
+  return state.plotlines.filter((p) => {
+    if (kf !== 'all' && p.kind !== kf) return false;
+    if (!q) return true;
+    return `${plotlineDisplayTitle(p)} ${p.summary || ''}`.toLowerCase().includes(q);
+  });
+}
+
+function renderPlotListHtml(list, selectedId, countByPlot) {
+  if (!list.length) return '<div class="empty">Không có tuyến truyện phù hợp bộ lọc</div>';
+  return list.map((p) => `
+    <div class="card plotline-card ${selectedId === p.id ? 'active' : ''} mb-8" data-action="select-plotline" data-id="${p.id}">
+      <div class="row">
+        <span class="chip ${p.kind === 'side' ? 'warn' : 'ok'}">${p.kind === 'main' ? 'Chính' : 'Phụ'}</span>
+        <b class="grow">${esc(plotlineDisplayTitle(p))}</b>
+        <span class="muted" style="font-size:11.5px">${countByPlot.get(p.id) || 0} ch</span>
+      </div>
+      <div class="muted mt-4" style="font-size:12px">${esc(p.summary || 'Chưa có tóm tắt')}</div>
+      <div class="row mt-8">
+        <button class="btn small secondary" data-action="edit-plotline" data-id="${p.id}">Sửa</button>
+        <button class="btn small danger" data-action="delete-plotline" data-id="${p.id}">Xóa</button>
+      </div>
+    </div>`).join('');
+}
+
+function filterPlotNodes(selected) {
+  if (!selected) return [];
+  const volFilter = state.plotVolumeFilter || 'all';
+  const q = (state.plotChapterQuery || '').trim().toLowerCase();
+  return state.chapters.filter((c) => {
+    if (c.plotline_id !== selected.id) return false;
+    if (volFilter === 'none' && c.volume_id) return false;
+    if (volFilter !== 'all' && volFilter !== 'none' && String(c.volume_id) !== String(volFilter)) return false;
+    if (q && !`${c.title || ''} ${c.summary || ''}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+function renderPlotTimelineHtml(nodes, selected, volMap) {
+  if (!selected) return state.plotlines.length ? '<div class="empty">Hãy chọn một tuyến truyện ở cột trái</div>' : '<div class="empty">Chưa có tuyến truyện nào: bấm ＋ ở cột trái để tạo tuyến đầu tiên</div>';
+  if (!nodes.length) return '<div class="empty">Không có chương nào khớp bộ lọc. Hãy thêm chương mới hoặc đổi bộ lọc.</div>';
+  return `<div class="timeline">${nodes.map((c, i) => {
+    const wc = chapterWordCount(c);
+    return `
+      <div class="card timeline-node ${selected.kind === 'side' ? 'side' : ''}">
+        <div class="row" style="flex-wrap:wrap;gap:6px">
+          <b class="grow" style="cursor:pointer" data-action="open-chapter" data-id="${c.id}">${i + 1}. ${esc(c.title)}</b>
+          <span class="chip">${esc(c.volume_id ? (volMap.get(c.volume_id) || 'Chưa phân quyển') : 'Chưa phân quyển')}</span>
+          <span class="chip ${wc > 0 ? 'ok' : ''}">${wc > 0 ? `${wc} từ` : 'Chưa viết'}</span>
+          <button class="btn small secondary" data-action="edit-chapter" data-id="${c.id}">Sửa</button>
+          <button class="btn small" data-action="open-chapter" data-id="${c.id}">Mở viết</button>
+        </div>
+        <div class="muted mt-4">${esc(c.summary || 'Chưa có tóm tắt dàn ý')}</div>
+      </div>`;
+  }).join('')}</div>`;
+}
+
 async function renderPlot(content) {
-  const workId = state.workId;
   const plotlines = state.plotlines;
   if (!state.currentPlotlineId && plotlines.length) state.currentPlotlineId = plotlines[0].id;
   const selected = plotlines.find((p) => p.id === state.currentPlotlineId) || null;
-  const nodes = state.chapters.filter((c) => selected && c.plotline_id === selected.id);
+  const volFilter = state.plotVolumeFilter || 'all';
+  const countByPlot = new Map();
+  for (const ch of state.chapters) {
+    if (ch.plotline_id) countByPlot.set(ch.plotline_id, (countByPlot.get(ch.plotline_id) || 0) + 1);
+  }
+  const mainCount = plotlines.filter((p) => p.kind === 'main').length;
+  const sideCount = plotlines.length - mainCount;
+  const filteredPlots = filterPlotlinesList();
+  const volMap = new Map(state.volumes.map((v) => [v.id, v.title]));
+  const allNodes = selected ? state.chapters.filter((c) => c.plotline_id === selected.id) : [];
+  const nodes = filterPlotNodes(selected);
+  const writtenCount = nodes.filter((c) => chapterWordCount(c) > 0).length;
+  const totalWords = nodes.reduce((sum, c) => sum + chapterWordCount(c), 0);
+  const charById = new Map(state.characters.map((c) => [c.id, c]));
+  const plotChars = selected
+    ? state.plotlineCharacters.filter((pc) => pc.plotline_id === selected.id && charById.has(pc.character_id))
+    : [];
+
   content.innerHTML = `
     <div class="plot-container">
       <div class="panel plot-list-panel">
         <div class="row mb-8">
-          <h3 style="margin:0">剧情线 ${helpDot('plotline')}</h3>
+          <h3 style="margin:0">Tuyến truyện (${plotlines.length}) ${helpDot('plotline')}</h3>
           <div class="grow"></div>
-          <button class="btn small secondary" data-action="ai-gen-plotlines-new" title="AI 生成剧情线（可一次生成多条）">✨ AI</button>
-          <button class="btn small" data-action="new-plotline">＋</button>
+          <button class="btn small secondary" data-action="ai-gen-plotlines-new" title="AI gợi ý nhiều tuyến truyện mới">✨ AI</button>
+          <button class="btn small" data-action="new-plotline" title="Tạo tuyến truyện mới">＋</button>
         </div>
-        ${plotlines.length ? plotlines.map((p) => `
-          <div class="card plotline-card ${selected && selected.id === p.id ? 'active' : ''} mb-8" data-action="select-plotline" data-id="${p.id}">
-            <div class="row">
-              <span class="chip ${p.kind === 'side' ? 'warn' : ''}">${p.kind === 'main' ? '主线' : '支线'}</span>
-              <b class="grow">${esc(plotlineDisplayTitle(p))}</b>
-            </div>
-            <div class="muted" style="font-size:12px">${esc(p.summary || '暂无简介')}</div>
-            <div class="row mt-8">
-              <button class="btn small secondary" data-action="edit-plotline" data-id="${p.id}">编辑</button>
-              <button class="btn small danger" data-action="delete-plotline" data-id="${p.id}">删除</button>
-            </div>
-          </div>
-        `).join('') : '<div class="empty">还没有剧情线：点击本列表右上角的 ＋ 新建第一条剧情线</div>'}
+        <input id="plot-search" placeholder="Tìm tuyến truyện..." class="mb-8" value="${esc(state.plotQuery || '')}">
+        <div class="filter-pills mb-8">
+          <button class="chip-filter ${(state.plotKindFilter || 'all') === 'all' ? 'active' : ''}" data-action="plot-kind-filter" data-kind="all">Tất cả (${plotlines.length})</button>
+          <button class="chip-filter ${state.plotKindFilter === 'main' ? 'active' : ''}" data-action="plot-kind-filter" data-kind="main">Chính (${mainCount})</button>
+          <button class="chip-filter ${state.plotKindFilter === 'side' ? 'active' : ''}" data-action="plot-kind-filter" data-kind="side">Phụ (${sideCount})</button>
+        </div>
+        <div id="plotline-list">
+          ${renderPlotListHtml(filteredPlots, selected?.id, countByPlot)}
+        </div>
       </div>
       <div class="plot-main">
         <div class="card mb-12">
-          <div class="row">
-            <h3 style="margin:0">${selected ? esc(plotlineDisplayTitle(selected)) : '全局预览'}</h3>
+          <div class="row" style="flex-wrap:wrap;gap:8px">
+            <h3 style="margin:0">${selected ? esc(plotlineDisplayTitle(selected)) : 'Tổng quan tuyến truyện'}</h3>
+            <span class="chip">${nodes.length} chương/chặng</span>
+            ${selected ? `<span class="chip ${writtenCount === nodes.length && nodes.length ? 'ok' : ''}">${writtenCount}/${nodes.length} đã viết${totalWords ? ` · ${totalWords.toLocaleString()} từ` : ''}</span>` : ''}
+            <span class="chip ok">${plotChars.length} nhân vật</span>
             <div class="grow"></div>
-            <button class="btn small secondary" data-action="new-chapter-with-plot" data-id="${selected ? selected.id : ''}">在此线新增章节</button>
+            ${selected ? `
+              <input id="plot-chapter-search" placeholder="Lọc mốc chương..." style="width:auto;min-width:150px" value="${esc(state.plotChapterQuery || '')}">
+              <select id="plot-volume-filter" style="width:auto;min-width:150px" aria-label="Lọc theo quyển">
+                <option value="all" ${volFilter === 'all' ? 'selected' : ''}>Tất cả quyển (${allNodes.length})</option>
+                ${state.volumes.map((v) => `<option value="${v.id}" ${String(volFilter) === String(v.id) ? 'selected' : ''}>${esc(v.title)}</option>`).join('')}
+                <option value="none" ${volFilter === 'none' ? 'selected' : ''}>Chưa phân quyển</option>
+              </select>
+            ` : ''}
+            <button class="btn small secondary" data-action="new-chapter-with-plot" data-id="${selected ? selected.id : ''}">＋ Thêm chương vào tuyến</button>
           </div>
-          <div class="muted mt-8">${selected ? esc(selected.summary || '暂无剧情简介') : (plotlines.length ? '选择左侧剧情线查看节点' : '新建剧情线后，这里会展示该线的章节节点')}</div>
+          <div class="muted mt-8" style="white-space:pre-wrap;line-height:1.55">${selected ? esc(selected.summary || 'Chưa có tóm tắt tuyến truyện') : (plotlines.length ? 'Chọn một tuyến truyện bên trái để xem các mốc chương' : 'Sau khi tạo tuyến truyện, các mốc chương thuộc tuyến sẽ hiện ở đây')}</div>
         </div>
-        ${!selected ? (plotlines.length ? '<div class="empty">请选择一条剧情线</div>' : '<div class="empty">还没有剧情线：点击左侧「剧情线」列表右上角的 ＋ 新建第一条剧情线</div>') : nodes.length ? `
-          <div class="timeline">
-            ${nodes.map((c, i) => `
-              <div class="card timeline-node ${selected.kind === 'side' ? 'side' : ''}" data-action="open-chapter" data-id="${c.id}">
-                <div class="row">
-                  <b>${i + 1}. ${esc(c.title)}</b>
-                  <span class="chip">${esc(c.volume_id ? (state.volumes.find((v) => v.id === c.volume_id)?.title || '未分卷') : '未分卷')}</span>
-                </div>
-                <div class="muted">${esc(c.summary || '暂无大纲摘要')}</div>
-              </div>
-            `).join('')}
+        ${selected ? `
+          <div class="card mb-12">
+            <div class="card-head">
+              <span class="card-title">👥 Nhân vật trong tuyến (${plotChars.length})</span>
+              <button class="btn small secondary" data-action="add-plotline-char" data-plot="${selected.id}">＋ Gắn nhân vật</button>
+            </div>
+            ${plotChars.length ? plotChars.map((pc) => {
+              const ch = charById.get(pc.character_id);
+              return `<div class="row tree-item" style="flex-wrap:wrap;gap:6px">
+                <button class="rel-jump-btn" data-action="select-character" data-id="${ch.id}" title="Mở hồ sơ ${esc(ch.name)}">${esc(ch.name)}</button>
+                <span class="grow muted">${esc(pc.status || 'Chưa ghi trạng thái')}${pc.notes ? ` · ${esc(pc.notes)}` : ''}</span>
+                <button class="btn small secondary" data-action="edit-plotline-char" data-char="${ch.id}" data-plot="${selected.id}">Sửa</button>
+                <button class="btn small danger" data-action="delete-plotline-char" data-id="${pc.id}" title="Gỡ khỏi tuyến">✕</button>
+              </div>`;
+            }).join('') : '<div class="muted">Chưa gắn nhân vật nào vào tuyến này. Bấm «＋ Gắn nhân vật» để liên kết.</div>'}
           </div>
-        ` : '<div class="empty">这条剧情线还没有节点，点击右上角新增。</div>'}
+        ` : ''}
+        <div id="plot-timeline-list">
+          ${renderPlotTimelineHtml(nodes, selected, volMap)}
+        </div>
       </div>
     </div>`;
 }
 
 // ---------- outline view ----------
-// 思维导图根节点：优先使用“卷”，没有卷时使用“剧情线”，最后补充未关联章节节点。
 function outlineRoots() {
   const roots = [];
   if (state.volumes.length) {
@@ -3134,19 +3277,14 @@ function outlineRoots() {
       ? state.chapters.some((c) => !c.plotline_id && !c.parent_id)
       : state.chapters.some((c) => !c.parent_id);
   if (hasUnassigned) {
-    roots.push({ id: 'unassigned', type: 'unassigned', title: '未分卷 / 未关联', summary: '没有关联到卷或剧情线的章节' });
+    roots.push({ id: 'unassigned', type: 'unassigned', title: 'Chưa phân quyển / Chưa gắn tuyến', summary: 'Các chương chưa được gán vào quyển hoặc tuyến truyện' });
   }
   return roots;
 }
 
-// 获取某个根节点下的细分剧情（章节/场景）。
 function outlineChildrenOf(root) {
-  if (root.type === 'volume') {
-    return state.chapters.filter((c) => c.volume_id === root.id && !c.parent_id);
-  }
-  if (root.type === 'plotline') {
-    return state.chapters.filter((c) => c.plotline_id === root.id && !c.parent_id);
-  }
+  if (root.type === 'volume') return state.chapters.filter((c) => c.volume_id === root.id && !c.parent_id);
+  if (root.type === 'plotline') return state.chapters.filter((c) => c.plotline_id === root.id && !c.parent_id);
   if (root.type === 'unassigned') {
     if (state.volumes.length) return state.chapters.filter((c) => !c.volume_id && !c.parent_id);
     return state.chapters.filter((c) => !c.plotline_id && !c.parent_id);
@@ -3154,11 +3292,55 @@ function outlineChildrenOf(root) {
   return [];
 }
 
-// F-12/F-27：一次 O(N) 预构建章节索引（parentId→children 与 volumeId→根章节），
-// 渲染时 O(1) 查询，避免每节点对 state.chapters 全量 filter 造成 O(N²)。
+function chapterHasBlueprint(c) {
+  try {
+    const bp = JSON.parse(c?.blueprint_json || '{}');
+    return ['scene_goal', 'plot_points', 'conflicts', 'character_changes', 'hook', 'references'].some((k) => String(bp[k] || '').trim());
+  } catch (_) {
+    return false;
+  }
+}
+
+function outlineChapterMatches(c) {
+  const q = String(state.outlineQuery || '').trim().toLowerCase();
+  const st = state.outlineStatusFilter || 'all';
+  const pf = state.outlinePlotFilter || 'all';
+  if (pf === 'none' && c.plotline_id) return false;
+  if (pf !== 'all' && pf !== 'none' && String(c.plotline_id) !== String(pf)) return false;
+  const wc = chapterWordCount(c);
+  if (st === 'written' && wc <= 0) return false;
+  if (st === 'empty' && wc > 0) return false;
+  if (st === 'outlined' && !String(c.summary || '').trim()) return false;
+  if (st === 'bp' && !chapterHasBlueprint(c)) return false;
+  if (!q) return true;
+  return String(c.title || '').toLowerCase().includes(q) || String(c.summary || '').toLowerCase().includes(q);
+}
+
+function openOutlineBlueprintModal(ch) {
+  let bp = {};
+  try { bp = JSON.parse(ch?.blueprint_json || '{}') || {}; } catch (_) { bp = {}; }
+  openModal({
+    title: `📐 Dàn ý chi tiết (Blueprint) · ${ch.title}`,
+    body: `
+      <div class="form-grid">
+        <div class="field full"><label>Mục tiêu cảnh / chương (scene_goal)</label><input id="obp-goal" value="${esc(bp.scene_goal || '')}"></div>
+        <div class="field full"><label>Các nút thắt chính (plot_points)</label><textarea id="obp-points" rows="4">${esc(bp.plot_points || '')}</textarea></div>
+        <div class="field full"><label>Xung đột & bước ngoặt (conflicts)</label><textarea id="obp-conflicts" rows="3">${esc(bp.conflicts || '')}</textarea></div>
+        <div class="field full"><label>Biến chuyển nhân vật (character_changes)</label><textarea id="obp-changes" rows="2">${esc(bp.character_changes || '')}</textarea></div>
+        <div class="field full"><label>Móc nối chương sau (hook)</label><textarea id="obp-hook" rows="2">${esc(bp.hook || '')}</textarea></div>
+        <div class="field full"><label>Thiết lập / cài cắm tham chiếu (references)</label><textarea id="obp-refs" rows="2">${esc(bp.references || '')}</textarea></div>
+      </div>`,
+    footer: `
+      <button class="btn secondary" data-close-modal>Đóng</button>
+      <button class="btn secondary" data-action="open-chapter" data-id="${ch.id}">Mở soạn thảo</button>
+      <button class="btn" data-action="save-outline-bp" data-id="${ch.id}">Lưu Blueprint</button>`,
+    large: true
+  });
+}
+
 function buildChapterIndex() {
-  const byParent = new Map(); // parentId(或null) -> [chapters]
-  const rootsOfVolume = new Map(); // volumeId(或null) -> [根章节]
+  const byParent = new Map();
+  const rootsOfVolume = new Map();
   for (const c of state.chapters) {
     const p = c.parent_id || null;
     if (!byParent.has(p)) byParent.set(p, []);
@@ -3176,109 +3358,180 @@ function renderOutlineList(content) {
   const volumes = state.volumes;
   const { byParent, rootsOfVolume } = buildChapterIndex();
   const childrenOf = (parentId) => byParent.get(parentId || null) || [];
-  const rootsOfVolumeFn = (vid) => rootsOfVolume.get(vid) || [];
-  const unassigned = rootsOfVolume.get(null) || [];
-  const renderNode = (c, depth = 0) => `
-    <li>
-      <div class="tree-item" data-action="open-chapter" data-id="${c.id}" style="padding-left:${8 + depth * 14}px">
-        <span>📄</span> <span class="grow">${esc(c.title)}</span>
-        <span class="muted" style="font-size:12px">${chapterWordCount(c)}字</span>
-        <span class="tree-actions">
-          <button class="btn small secondary" data-action="edit-chapter" data-id="${c.id}">编辑</button>
-          <button class="btn small danger" data-action="delete-chapter" data-id="${c.id}">删</button>
-        </span>
-      </div>
-      ${childrenOf(c.id).length ? `<ul>${childrenOf(c.id).map((x) => renderNode(x, depth + 1)).join('')}</ul>` : ''}
-    </li>`;
+  const hasFilter = Boolean(String(state.outlineQuery || '').trim())
+    || (state.outlineStatusFilter || 'all') !== 'all'
+    || (state.outlinePlotFilter || 'all') !== 'all';
+  const plotMap = new Map(state.plotlines.map((p) => [p.id, p]));
+  const nodeMatchesOrHasChild = (c) => outlineChapterMatches(c) || childrenOf(c.id).some(nodeMatchesOrHasChild);
+  const renderNode = (c, depth = 0) => {
+    const sub = childrenOf(c.id).filter((x) => !hasFilter || nodeMatchesOrHasChild(x));
+    const wc = chapterWordCount(c);
+    const hasBp = chapterHasBlueprint(c);
+    const pl = c.plotline_id ? plotMap.get(c.plotline_id) : null;
+    return `
+      <li>
+        <div class="tree-item" data-action="open-chapter" data-id="${c.id}" style="padding-left:${8 + depth * 14}px">
+          <span>📄</span>
+          <span class="grow">
+            ${esc(c.title)}
+            ${pl ? `<span class="chip ${pl.kind === 'side' ? 'warn' : 'ok'}" style="margin-left:6px;font-size:11px">${esc(plotlineDisplayTitle(pl).slice(0, 32))}</span>` : ''}
+            ${c.summary ? `<div class="muted" style="font-size:11.5px;font-weight:400">${esc(c.summary.slice(0, 96))}</div>` : ''}
+          </span>
+          <button class="chip ${hasBp ? 'ok' : ''}" data-action="view-chapter-bp" data-id="${c.id}" title="Xem hoặc sửa dàn ý 6 trường (Blueprint)" style="cursor:pointer;border:none">${hasBp ? '📐 BP' : '＋ BP'}</button>
+          <span class="chip ${wc > 0 ? 'ok' : ''}">${wc > 0 ? `${wc} từ` : 'Trống'}</span>
+          <span class="tree-actions">
+            <button class="btn small secondary" data-action="edit-chapter" data-id="${c.id}">Sửa</button>
+            <button class="btn small danger" data-action="delete-chapter" data-id="${c.id}">Xóa</button>
+          </span>
+        </div>
+        ${sub.length ? `<ul>${sub.map((x) => renderNode(x, depth + 1)).join('')}</ul>` : ''}
+      </li>`;
+  };
+  const rootsOfVolumeFn = (vid) => (rootsOfVolume.get(vid) || []).filter((c) => !hasFilter || nodeMatchesOrHasChild(c));
+  const unassigned = rootsOfVolumeFn(null);
   content.innerHTML = `
-    ${volumes.length ? volumes.map((v) => `
+    ${volumes.length ? volumes.map((v) => {
+      const allInVol = rootsOfVolume.get(v.id) || [];
+      const list = rootsOfVolumeFn(v.id);
+      if (hasFilter && !list.length) return '';
+      const collapsed = !hasFilter && !!state.outlineCollapsedVols?.[v.id];
+      const writtenCnt = allInVol.filter((c) => chapterWordCount(c) > 0).length;
+      const bpCnt = allInVol.filter(chapterHasBlueprint).length;
+      const wordsCnt = allInVol.reduce((s, c) => s + chapterWordCount(c), 0);
+      return `
       <div class="card mb-12">
-        <div class="card-head">
-          <div>
-            <span class="card-title">📚 ${esc(v.title)}</span>
-            <div class="card-sub">${esc(v.summary || '暂无卷简介')}</div>
+        <div class="card-head" style="gap:8px;flex-wrap:wrap">
+          <div class="grow" style="cursor:pointer" data-action="toggle-outline-vol" data-id="${v.id}">
+            <span class="card-title">${collapsed ? '▸' : '▾'} 📚 ${esc(v.title)}</span>
+            <div class="row mt-4" style="gap:6px;flex-wrap:wrap">
+              <span class="chip ${writtenCnt > 0 ? 'ok' : ''}">${writtenCnt}/${allInVol.length} đã viết</span>
+              <span class="chip ${bpCnt === allInVol.length && allInVol.length ? 'ok' : ''}">📐 ${bpCnt}/${allInVol.length} Blueprint</span>
+              ${wordsCnt ? `<span class="chip">${wordsCnt.toLocaleString('vi-VN')} từ</span>` : ''}
+            </div>
+            <div class="card-sub mt-4" style="white-space:pre-wrap">${esc(v.summary || 'Chưa có tóm tắt quyển')}</div>
           </div>
           <div class="row">
-            <button class="btn small secondary" data-action="edit-volume" data-id="${v.id}">编辑</button>
-            <button class="btn small danger" data-action="delete-volume" data-id="${v.id}">删除</button>
-            <button class="btn small" data-action="new-chapter-in-volume" data-id="${v.id}">＋ 章节</button>
+            <button class="btn small secondary" data-action="edit-volume" data-id="${v.id}">Sửa</button>
+            <button class="btn small danger" data-action="delete-volume" data-id="${v.id}">Xóa</button>
+            <button class="btn small" data-action="new-chapter-in-volume" data-id="${v.id}">＋ Chương</button>
           </div>
         </div>
-        <ul class="tree">
-          ${rootsOfVolumeFn(v.id).length ? rootsOfVolumeFn(v.id).map((c) => renderNode(c)).join('') : '<li class="muted" style="padding:6px 10px">本卷还没有章节</li>'}
-        </ul>
-      </div>
-    `).join('') : '<div class="empty">还没有卷。可以创建卷来组织大纲。</div>'}
+        ${collapsed ? '' : `<ul class="tree">
+          ${list.length ? list.map((c) => renderNode(c)).join('') : '<li class="muted" style="padding:6px 10px">Quyển này chưa có chương nào</li>'}
+        </ul>`}
+      </div>`;
+    }).join('') : '<div class="empty">Chưa có quyển nào. Hãy tạo quyển để sắp xếp dàn ý gọn hơn.</div>'}
+    ${(!hasFilter || unassigned.length) ? `
     <div class="card">
-      <div class="card-head"><span class="card-title">未分卷章节</span><button class="btn small" data-action="new-chapter">＋ 新建</button></div>
-      <ul class="tree">${unassigned.length ? unassigned.map((c) => renderNode(c)).join('') : '<li class="muted" style="padding:6px 10px">暂无未分卷章节</li>'}</ul>
-    </div>`;
+      <div class="card-head"><span class="card-title">Chương chưa phân quyển</span><button class="btn small" data-action="new-chapter">＋ Tạo mới</button></div>
+      <ul class="tree">${unassigned.length ? unassigned.map((c) => renderNode(c)).join('') : '<li class="muted" style="padding:6px 10px">Không có chương chưa phân quyển</li>'}</ul>
+    </div>` : ''}`;
 }
 
 function renderOutlineMind(content) {
   const roots = outlineRoots();
   if (!roots.length) {
-    content.innerHTML = '<div class="empty">还没有卷或剧情线。先新建卷或剧情线，思维导图会自动组织章节。</div>';
+    content.innerHTML = '<div class="empty">Chưa có quyển hoặc tuyến truyện. Hãy tạo quyển/tuyến trước để sơ đồ tư duy tự gom chương.</div>';
     return;
   }
-  content.innerHTML = `<div class="mindmap">${roots.map((root) => {
-    const children = outlineChildrenOf(root);
+  const hasFilter = Boolean(String(state.outlineQuery || '').trim())
+    || (state.outlineStatusFilter || 'all') !== 'all'
+    || (state.outlinePlotFilter || 'all') !== 'all';
+  const html = roots.map((root) => {
+    const allChildren = outlineChildrenOf(root);
+    const children = hasFilter ? allChildren.filter(outlineChapterMatches) : allChildren;
+    if (hasFilter && !children.length) return '';
     return `
-      <div class="mind-node" data-node-id="${root.id}" data-node-type="${root.type}">
+      <div class="mind-node ${hasFilter ? 'open' : ''}" data-node-id="${root.id}" data-node-type="${root.type}">
         <div class="mind-node-head" data-action="toggle-mind-node" data-node-id="${root.id}" data-node-type="${root.type}">
           <span class="mind-node-icon">${root.type === 'volume' ? '📚' : root.type === 'unassigned' ? '📂' : '🛤️'}</span>
           <span class="grow">
             <b>${esc(root.title)}</b>
-            <span class="muted" style="display:block;font-size:12px">${esc(root.summary || (root.type === 'volume' ? '卷简介' : '剧情线简介'))}</span>
+            <span class="muted" style="display:block;font-size:12px">${esc(root.summary || (root.type === 'volume' ? 'Tóm tắt quyển' : 'Tóm tắt tuyến truyện'))}</span>
           </span>
-          <span class="chip">${children.length} 个细分剧情</span>
+          <span class="chip">${children.length}${hasFilter ? `/${allChildren.length}` : ''} chương/cảnh</span>
           <span class="mind-toggle">▸</span>
           <span class="tree-actions">
             ${root.type === 'unassigned' ? `
-              <button class="btn small" data-action="new-chapter">＋ 新建章节</button>
+              <button class="btn small" data-action="new-chapter">＋ Tạo chương</button>
             ` : `
-              <button class="btn small secondary" data-action="${root.type === 'volume' ? 'edit-volume' : 'edit-plotline'}" data-id="${root.id}">编辑</button>
-              <button class="btn small danger" data-action="${root.type === 'volume' ? 'delete-volume' : 'delete-plotline'}" data-id="${root.id}">删</button>
-              <button class="btn small" data-action="${root.type === 'volume' ? 'new-chapter-in-volume' : 'new-chapter-with-plot'}" data-id="${root.id}">＋ 章节</button>
+              <button class="btn small secondary" data-action="${root.type === 'volume' ? 'edit-volume' : 'edit-plotline'}" data-id="${root.id}">Sửa</button>
+              <button class="btn small danger" data-action="${root.type === 'volume' ? 'delete-volume' : 'delete-plotline'}" data-id="${root.id}">Xóa</button>
+              <button class="btn small" data-action="${root.type === 'volume' ? 'new-chapter-in-volume' : 'new-chapter-with-plot'}" data-id="${root.id}">＋ Chương</button>
             `}
           </span>
         </div>
         <div class="mind-children">
-          ${children.length ? children.map((c) => `
+          ${children.length ? children.map((c) => {
+            const wc = chapterWordCount(c);
+            const hasBp = chapterHasBlueprint(c);
+            return `
             <div class="mind-child" data-action="open-chapter" data-id="${c.id}">
               <span>📄</span>
               <span class="grow">${esc(c.title)}</span>
-              <span class="muted" style="font-size:12px">${chapterWordCount(c)}字</span>
+              <button class="chip ${hasBp ? 'ok' : ''}" data-action="view-chapter-bp" data-id="${c.id}" style="cursor:pointer;border:none">${hasBp ? '📐 BP' : '＋ BP'}</button>
+              <span class="chip ${wc > 0 ? 'ok' : ''}">${wc > 0 ? `${wc} từ` : 'Trống'}</span>
               <span class="tree-actions">
-                <button class="btn small secondary" data-action="edit-chapter" data-id="${c.id}">编辑</button>
-                <button class="btn small danger" data-action="delete-chapter" data-id="${c.id}">删</button>
+                <button class="btn small secondary" data-action="edit-chapter" data-id="${c.id}">Sửa</button>
+                <button class="btn small danger" data-action="delete-chapter" data-id="${c.id}">Xóa</button>
               </span>
-            </div>
-          `).join('') : '<div class="muted" style="padding:8px 12px">还没有细分剧情</div>'}
+            </div>`;
+          }).join('') : '<div class="muted" style="padding:8px 12px">Chưa có chương/cảnh con nào</div>'}
         </div>
       </div>`;
-  }).join('')}</div>`;
+  }).join('');
+  content.innerHTML = html ? `<div class="mindmap">${html}</div>` : '<div class="empty">Không tìm thấy chương nào khớp điều kiện lọc.</div>';
+}
+
+function renderOutlineContentOnly() {
+  const target = $('#outline-content');
+  if (!target) return;
+  if (state.outlineMode === 'list') renderOutlineList(target);
+  else renderOutlineMind(target);
 }
 
 async function renderOutline(content) {
+  const totalChapters = state.chapters.length;
+  const writtenChapters = state.chapters.filter((c) => chapterWordCount(c) > 0).length;
+  const bpChapters = state.chapters.filter(chapterHasBlueprint).length;
+  const totalWords = state.chapters.reduce((sum, c) => sum + chapterWordCount(c), 0);
+  const st = state.outlineStatusFilter || 'all';
+  const pf = state.outlinePlotFilter || 'all';
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">大纲 ${helpDot('outline')}</h1>
-        <div class="page-sub">思维导图式查看重要节点与细分剧情，点击节点展开</div>
+        <h1 class="page-title">Dàn ý ${helpDot('outline')}</h1>
+        <div class="page-sub">Xem sơ đồ tư duy hoặc danh sách theo quyển/tuyến; bấm 📐 BP để xem/sửa dàn ý 6 trường, hoặc mở trình soạn thảo</div>
       </div>
       <div class="page-actions">
-        <button class="btn small ${state.outlineMode === 'mind' ? '' : 'secondary'}" data-action="set-outline-mode" data-mode="mind">思维导图</button>
-        <button class="btn small ${state.outlineMode === 'list' ? '' : 'secondary'}" data-action="set-outline-mode" data-mode="list">列表</button>
-        <button class="btn secondary" data-action="ai-gen-outline">✨ AI 大纲（整卷）</button>
-        <button class="btn secondary" data-action="new-volume">＋ 新建卷</button>
-        <button class="btn" data-action="new-chapter">＋ 新建章节/场景</button>
+        <button class="btn small ${state.outlineMode === 'mind' ? '' : 'secondary'}" data-action="set-outline-mode" data-mode="mind">Sơ đồ tư duy</button>
+        <button class="btn small ${state.outlineMode === 'list' ? '' : 'secondary'}" data-action="set-outline-mode" data-mode="list">Danh sách</button>
+        <button class="btn secondary" data-action="ai-gen-outline">✨ AI Dàn ý (cả quyển)</button>
+        <button class="btn secondary" data-action="new-volume">＋ Tạo quyển</button>
+        <button class="btn" data-action="new-chapter">＋ Tạo chương/cảnh</button>
+      </div>
+    </div>
+    <div class="outline-toolbar" style="flex-wrap:wrap">
+      <input id="outline-search" placeholder="Tìm theo tên chương hoặc tóm tắt dàn ý..." value="${esc(state.outlineQuery || '')}">
+      <select id="outline-plot-filter" style="width:auto;min-width:170px" aria-label="Lọc theo tuyến truyện">
+        <option value="all" ${pf === 'all' ? 'selected' : ''}>Tất cả tuyến (${state.plotlines.length})</option>
+        ${state.plotlines.map((p) => `<option value="${p.id}" ${String(pf) === String(p.id) ? 'selected' : ''}>${esc(plotlineDisplayTitle(p))}</option>`).join('')}
+        <option value="none" ${pf === 'none' ? 'selected' : ''}>Chưa gắn tuyến</option>
+      </select>
+      <div class="filter-pills" style="margin:0">
+        <button class="chip-filter ${st === 'all' ? 'active' : ''}" data-action="outline-status-filter" data-status="all">Tất cả (${totalChapters})</button>
+        <button class="chip-filter ${st === 'written' ? 'active' : ''}" data-action="outline-status-filter" data-status="written">Đã viết (${writtenChapters})</button>
+        <button class="chip-filter ${st === 'empty' ? 'active' : ''}" data-action="outline-status-filter" data-status="empty">Chưa viết (${totalChapters - writtenChapters})</button>
+        <button class="chip-filter ${st === 'bp' ? 'active' : ''}" data-action="outline-status-filter" data-status="bp">📐 Có Blueprint (${bpChapters})</button>
+      </div>
+      <button class="btn small secondary" data-action="outline-expand-all">Mở hết</button>
+      <button class="btn small secondary" data-action="outline-collapse-all">Thu gọn</button>
+      <div class="outline-stats">
+        <span>${state.volumes.length} quyển</span> · <span>${totalWords.toLocaleString('vi-VN')} từ</span>
       </div>
     </div>
     <div id="outline-content"></div>`;
-  const target = $('#outline-content');
-  if (state.outlineMode === 'list') renderOutlineList(target);
-  else renderOutlineMind(target);
+  renderOutlineContentOnly();
 }
 
 // ---------- writing view ----------
@@ -3814,93 +4067,93 @@ async function renderWriting(content) {
 
   const treeHTML = `
     <div class="row mb-8">
-      <b>目录 / 大纲</b>
+      <b>Mục lục / Dàn ý</b>
       <div class="grow"></div>
-      <button class="btn small" data-action="new-chapter">＋</button>
+      <button class="btn small" data-action="new-chapter" title="Tạo chương mới">＋</button>
     </div>
     ${volumes.length ? volumes.map((v) => `
       <div class="muted" style="padding:6px 8px">📚 ${esc(v.title)}</div>
       <ul class="tree">
         ${rootsOfVolumeFn(v.id).length ? rootsOfVolumeFn(v.id).map((c) => `
           <li><div class="tree-item ${current && current.id === c.id ? 'active' : ''}" data-action="open-chapter" data-id="${c.id}">📄 ${esc(c.title)}</div></li>
-        `).join('') : '<li class="muted" style="padding:2px 8px">空</li>'}
+        `).join('') : '<li class="muted" style="padding:2px 8px">Trống</li>'}
       </ul>
     `).join('') : ''}
-    <div class="muted" style="padding:6px 8px">未分卷</div>
+    <div class="muted" style="padding:6px 8px">Chưa phân quyển</div>
     <ul class="tree">
       ${unassigned.map((c) => `
         <li><div class="tree-item ${current && current.id === c.id ? 'active' : ''}" data-action="open-chapter" data-id="${c.id}">📄 ${esc(c.title)}</div></li>
-      `).join('') || '<li class="muted" style="padding:2px 8px">暂无章节</li>'}
+      `).join('') || '<li class="muted" style="padding:2px 8px">Chưa có chương nào</li>'}
     </ul>`;
 
   content.innerHTML = `
     <div class="writing-head page-head">
       <div>
-        <div class="writing-breadcrumb"><span>写作台</span><span aria-hidden="true">/</span><b>${esc(current ? current.title : '未选择章节')}</b></div>
-        <div class="page-sub">正文保存与故事状态分开显示；参考资料按需展开</div>
+        <div class="writing-breadcrumb"><span>Bàn viết</span><span aria-hidden="true">/</span><b>${esc(current ? current.title : 'Chưa chọn chương')}</b></div>
+        <div class="page-sub">Nội dung lưu trữ và trạng thái cốt truyện hiển thị tách biệt; bảng tham khảo mở khi cần</div>
       </div>
       <div class="page-actions">
         <div class="row" style="gap:4px">
-          <button class="btn small ${state.editorLayout === 'single' ? '' : 'secondary'}" data-action="set-layout" data-layout="single">单栏</button>
-          <button class="btn small ${state.editorLayout === 'two' ? '' : 'secondary'}" data-action="set-layout" data-layout="two">两栏</button>
-          <button class="btn small ${state.editorLayout === 'three' ? '' : 'secondary'}" data-action="set-layout" data-layout="three">三栏</button>
+          <button class="btn small ${state.editorLayout === 'single' ? '' : 'secondary'}" data-action="set-layout" data-layout="single">1 cột</button>
+          <button class="btn small ${state.editorLayout === 'two' ? '' : 'secondary'}" data-action="set-layout" data-layout="two">2 cột</button>
+          <button class="btn small ${state.editorLayout === 'three' ? '' : 'secondary'}" data-action="set-layout" data-layout="three">3 cột</button>
         </div>
-        <button class="btn small secondary" data-action="focus-mode">专注模式</button>
-        <button class="btn secondary" data-action="go-view" data-view="outline">大纲</button>
-        <button class="btn" data-action="new-chapter">＋ 新章节</button>
+        <button class="btn small secondary" data-action="focus-mode">Tập trung</button>
+        <button class="btn secondary" data-action="go-view" data-view="outline">Dàn ý</button>
+        <button class="btn" data-action="new-chapter">＋ Chương mới</button>
       </div>
     </div>
-    ${!current ? '<div class="empty">还没有章节，请先新建一个章节。</div>' : `
+    ${!current ? '<div class="empty">Chưa có chương nào, hãy tạo chương đầu tiên.</div>' : `
     <div class="writing-layout ${state.editorLayout}" id="writing-layout">
       <div class="panel panel-outline">${treeHTML}</div>
       <div class="panel panel-editor">
         <div class="editor-toolbar">
-          <div class="toolbar-group" title="格式">
+          <div class="toolbar-group" title="Định dạng">
             <button class="btn secondary small" data-action="format" data-format="bold"><b>B</b></button>
             <button class="btn secondary small" data-action="format" data-format="italic"><i>I</i></button>
             <button class="btn secondary small" data-action="format" data-format="underline"><u>U</u></button>
             <button class="btn secondary small" data-action="format" data-format="formatBlock" data-value="h2">H2</button>
-            <button class="btn secondary small" data-action="format" data-format="formatBlock" data-value="blockquote">引用</button>
-            <button class="btn secondary small" data-action="format" data-format="insertUnorderedList">列表</button>
-            <button class="btn secondary small" data-action="format" data-format="insertOrderedList">编号</button>
+            <button class="btn secondary small" data-action="format" data-format="formatBlock" data-value="blockquote">Trích dẫn</button>
+            <button class="btn secondary small" data-action="format" data-format="insertUnorderedList">Danh sách</button>
+            <button class="btn secondary small" data-action="format" data-format="insertOrderedList">Đánh số</button>
           </div>
           <span class="toolbar-sep"></span>
-          <div class="toolbar-group" title="AI 生成">
-            <button class="btn small" data-action="toolbar-ai-write"${helpTitle('slow_channel')}>✍️ AI 写作</button>
-            <button class="btn small secondary" data-action="toolbar-ai-polish"${helpTitle('direct_channel')}>✨ 润色</button>
-            <button class="btn small secondary" data-action="toolbar-ai-expand"${helpTitle('direct_channel')}>📖 扩写</button>
+          <div class="toolbar-group" title="AI Hỗ trợ viết">
+            <button class="btn small" data-action="toolbar-ai-write"${helpTitle('slow_channel')}>✍️ AI Viết</button>
+            <button class="btn small secondary" data-action="toolbar-ai-polish"${helpTitle('direct_channel')}>✨ Chuốt văn</button>
+            <button class="btn small secondary" data-action="toolbar-ai-expand"${helpTitle('direct_channel')}>📖 Viết mở rộng</button>
           </div>
           <span class="toolbar-sep"></span>
-          <div class="toolbar-group" title="文档操作">
-            <button class="btn small" data-action="manual-save-chapter">💾 手动保存</button>
-            <button class="btn small secondary" data-action="open-save-history">🕘 历史版本</button>
-            <button class="btn small" data-action="link-term-modal">🔗 关联设定</button>
-            <button class="btn small secondary" data-action="export-chapter-txt" data-id="${current.id}" title="导出本章为 TXT">📤 本章</button>
-            ${state.editorLayout === 'single' ? `<select id="chapter-switcher" title="单栏布局下目录被隐藏，用这里切换章节" style="max-width:200px">${chapters.map((c) => `<option value="${c.id}" ${c.id === current.id ? 'selected' : ''}>${esc(c.title)}</option>`).join('')}</select>` : ''}
+          <div class="toolbar-group" title="Thao tác tài liệu">
+            <button class="btn small" data-action="manual-save-chapter">💾 Lưu ngay</button>
+            <button class="btn small secondary" data-action="open-save-history">🕘 Lịch sử lưu</button>
+            <button class="btn small" data-action="link-term-modal">🔗 Gắn thiết lập</button>
+            <button class="btn small secondary" data-action="export-chapter-txt" data-id="${current.id}" title="Xuất chương này ra tệp TXT">📤 Xuất chương</button>
+            ${state.editorLayout === 'single' ? `<select id="chapter-switcher" title="Bố cục 1 cột ẩn mục lục, chọn chuyển chương tại đây" style="max-width:200px">${chapters.map((c) => `<option value="${c.id}" ${c.id === current.id ? 'selected' : ''}>${esc(c.title)}</option>`).join('')}</select>` : ''}
           </div>
         </div>
         <div class="editor-meta">
-          <input id="editor-title" value="${esc(current.title)}" placeholder="章节/场景标题">
+          <input id="editor-title" value="${esc(current.title)}" placeholder="Tiêu đề chương / cảnh">
         </div>
         <div id="chapter-recovery">${recoveryBarHtml(current)}</div>
         <div id="revision-closure-strip" class="revision-closure-strip">${revisionClosureStripHtml(current.id)}</div>
         <div id="editor-content" class="editor-content" contenteditable="true" data-chapter-id="${current.id}">${sanitizeEditorHtml(editorDraftHtmlFor(current))}</div>
-        <div class="editor-status" id="editor-status"><span>已加载</span> · <span id="editor-count">${wordCount(current.content)}</span> 字</div>
-        <div id="chapter-state-panel" class="chapter-state-panel" data-chapter-id="${current.id}" data-boundary="after"><div class="muted">正在读取本章状态…</div></div>
+        <div class="editor-status" id="editor-status"><span>Đã tải</span> · <span id="editor-count">${wordCount(current.content)}</span> từ</div>
+        <div id="chapter-state-panel" class="chapter-state-panel" data-chapter-id="${current.id}" data-boundary="after"><div class="muted">Đang tải trạng thái chương…</div></div>
       </div>
       <div class="panel panel-reference">
         <div class="reference-tabs reference-groups">
-          <button class="active" data-action="ref-tab" data-tab="terms">参考</button>
-          <button data-action="ref-tab" data-tab="context"${helpTitle('context_preview')}>上下文</button>
-          <button data-action="ref-tab" data-tab="ai">AI 工具</button>
+          <button class="active" data-action="ref-tab" data-tab="terms">Tham khảo</button>
+          <button data-action="ref-tab" data-tab="context"${helpTitle('context_preview')}>Ngữ cảnh AI</button>
+          <button data-action="ref-tab" data-tab="ai">Công cụ AI</button>
           <span class="grow"></span>
-          <button class="btn small secondary" data-action="ref-preview-toggle" title="展开/收起设定词条的内容预览">${state.refPreview ? '收起预览' : '展开预览'}</button>
+          <button class="btn small secondary" data-action="ref-preview-toggle" title="Mở rộng hoặc thu gọn phần xem trước nội dung thuật ngữ">${state.refPreview ? 'Thu gọn' : 'Xem trước'}</button>
         </div>
-        <div class="reference-subtabs" aria-label="参考类别">
-          <button class="active" data-action="ref-tab" data-tab="terms">设定</button>
-          <button data-action="ref-tab" data-tab="characters">角色</button>
-          <button data-action="ref-tab" data-tab="foreshadows"${helpTitle('event_ledger')}>伏笔</button>
-          <button data-action="ref-tab" data-tab="redlines"${helpTitle('redline')}>红线</button>
+        <div class="reference-subtabs" aria-label="Nhóm tham khảo">
+          <button class="active" data-action="ref-tab" data-tab="terms">Thuật ngữ</button>
+          <button data-action="ref-tab" data-tab="characters">Nhân vật</button>
+          <button data-action="ref-tab" data-tab="foreshadows"${helpTitle('event_ledger')}>Cài cắm</button>
+          <button data-action="ref-tab" data-tab="redlines"${helpTitle('redline')}>Quy tắc cấm</button>
         </div>
         <div class="reference-list" id="reference-list"></div>
       </div>
@@ -4293,7 +4546,8 @@ async function loadRetrievalIndexes() {
 }
 
 async function renderContextTab(list) {
-  list.innerHTML = '<div class="muted" style="padding:4px 2px">加载中…</div>';
+  if (!list) return;
+  list.innerHTML = '<div class="muted" style="padding:4px 2px">Đang tải…</div>';
   const chapter = state.chapters.find((c) => c.id === state.currentChapterId) || null;
   let ctx;
   try {
@@ -4809,37 +5063,37 @@ function clearEditorEmptyBlockIfStale() {
 
 // 参考面板「伏笔」页签：未闭合/已回收/已废弃分组，可跳转章节、标记状态。
 async function renderForeshadowTab(list) {
-  list.innerHTML = '<div class="muted" style="padding:4px 2px">加载中…</div>';
+  list.innerHTML = '<div class="muted" style="padding:4px 2px">Đang tải…</div>';
   let rows = [];
   try {
     const data = await api(`/novel/foreshadows?work_id=${state.workId}&status=all`);
     rows = data.foreshadows || [];
   } catch (e) {
-    list.innerHTML = `<div class="muted">加载失败：${esc(e.message)}</div>`;
+    list.innerHTML = `<div class="muted">Tải thất bại: ${esc(e.message)}</div>`;
     return;
   }
   const chName = (id) => state.chapters.find((c) => c.id === Number(id))?.title || '';
   const groups = [
-    { label: '未闭合', items: rows.filter((f) => f.foreshadow_status !== 'resolved' && f.foreshadow_status !== 'dropped'), cls: 'open' },
-    { label: '已回收', items: rows.filter((f) => f.foreshadow_status === 'resolved'), cls: 'resolved' },
-    { label: '已废弃', items: rows.filter((f) => f.foreshadow_status === 'dropped'), cls: 'dropped' }
+    { label: 'Chưa thu', items: rows.filter((f) => f.foreshadow_status !== 'resolved' && f.foreshadow_status !== 'dropped'), cls: 'open' },
+    { label: 'Đã thu', items: rows.filter((f) => f.foreshadow_status === 'resolved'), cls: 'resolved' },
+    { label: 'Đã bỏ', items: rows.filter((f) => f.foreshadow_status === 'dropped'), cls: 'dropped' }
   ];
-  let html = '<div class="muted" style="padding:4px 2px">伏笔账本：写作时必须照顾的“欠账”</div>';
+  let html = '<div class="muted" style="padding:4px 2px">Sổ phục bút: các manh mối cần theo dõi khi viết tiếp</div>';
   for (const g of groups) {
-    html += `<div class="ref-group-title">${g.label}（${g.items.length}）</div>`;
-    if (!g.items.length) { html += '<div class="muted" style="padding:2px 4px">无</div>'; continue; }
+    html += `<div class="ref-group-title">${g.label} (${g.items.length})</div>`;
+    if (!g.items.length) { html += '<div class="muted" style="padding:2px 4px">Không có</div>'; continue; }
     for (const f of g.items) {
       const buttons = g.cls === 'open'
-        ? `<button class="btn small" data-action="foreshadow-status" data-id="${f.id}" data-status="resolved">已回收</button>
-           <button class="btn small secondary" data-action="foreshadow-status" data-id="${f.id}" data-status="dropped">废弃</button>`
-        : `<button class="btn small secondary" data-action="foreshadow-status" data-id="${f.id}" data-status="open">恢复未闭合</button>`;
+        ? `<button class="btn small" data-action="foreshadow-status" data-id="${f.id}" data-status="resolved">Đã thu</button>
+           <button class="btn small secondary" data-action="foreshadow-status" data-id="${f.id}" data-status="dropped">Bỏ qua</button>`
+        : `<button class="btn small secondary" data-action="foreshadow-status" data-id="${f.id}" data-status="open">Mở lại</button>`;
       const goto = f.chapter_id
-        ? `<button class="btn small secondary" data-action="foreshadow-goto" data-id="${f.chapter_id}">跳转</button>`
+        ? `<button class="btn small secondary" data-action="foreshadow-goto" data-id="${f.chapter_id}">Mở chương</button>`
         : '';
       html += `
         <div class="reference-item foreshadow-item">
-          <div class="ref-title">${esc(f.summary || '（无描述）')}</div>
-          <div class="ref-desc muted">埋设：${esc(chName(f.chapter_id) || '未知章节')}${f.resolves_event_id ? ' · 回收事件 #' + f.resolves_event_id : ''}</div>
+          <div class="ref-title">${esc(f.summary || '(Chưa mô tả)')}</div>
+          <div class="ref-desc muted">Gieo tại: ${esc(chName(f.chapter_id) || 'Vĩ mô / Liên chương')}${f.resolves_event_id ? ' · Thu ở #' + f.resolves_event_id : ''}</div>
           <div class="row mt-4">${goto}${buttons}</div>
         </div>`;
     }
@@ -4849,67 +5103,67 @@ async function renderForeshadowTab(list) {
 
 // 参考面板「红线」页签：当前生效的风格契约 + 管理入口。
 async function renderRedlineTab(list) {
-  list.innerHTML = '<div class="muted" style="padding:4px 2px">加载中…</div>';
+  list.innerHTML = '<div class="muted" style="padding:4px 2px">Đang tải…</div>';
   let rows = [];
   try {
     const data = await api(`/novel/redlines?work_id=${state.workId}`);
     rows = data.redlines || [];
   } catch (e) {
-    list.innerHTML = `<div class="muted">加载失败：${esc(e.message)}</div>`;
+    list.innerHTML = `<div class="muted">Không tải được: ${esc(e.message)}</div>`;
     return;
   }
-  let html = '<div class="muted" style="padding:4px 2px">写作时必须避开的词句（反 AI 腔）</div>';
-  if (!rows.length) html += '<div class="muted" style="padding:2px 4px">当前未启用任何红线规则</div>';
+  let html = '<div class="muted" style="padding:4px 2px">Từ/cụm AI hay lặp và quy tắc cấm kỵ theo thế giới</div>';
+  if (!rows.length) html += '<div class="muted" style="padding:2px 4px">Chưa bật quy tắc rào chắn nào</div>';
   for (const r of rows) {
-    const kindName = r.kind === 'regex' ? '句式模式' : r.kind === 'word' ? '慎用词' : '慎用句式';
+    const kindName = r.kind === 'regex' ? 'Biểu thức regex' : r.kind === 'word' ? 'Từ hạn chế' : 'Cụm từ cấm';
     const exceptions = (r.exceptions || []).length
-      ? `<div class="ref-desc muted">豁免：${esc((r.exceptions || []).join('、'))}</div>`
+      ? `<div class="ref-desc muted">Miễn trừ: ${esc((r.exceptions || []).join(' · '))}</div>`
       : '';
     html += `
       <div class="reference-item">
-        <div class="ref-title">[${kindName}] ${esc(r.pattern)}${r.note ? `（${esc(r.note)}）` : ''}</div>
+        <div class="ref-title">[${kindName}] ${esc(r.pattern)}${r.note ? ` (${esc(r.note)})` : ''}</div>
         ${exceptions}
       </div>`;
   }
-  html += `<div class="row mt-8"><button class="btn small grow" data-action="redline-manage">⚙️ 管理红线</button></div>`;
+  html += `<div class="row mt-8"><button class="btn small grow" data-action="redline-manage">⚙️ Quản lý rào chắn</button></div>`;
   list.innerHTML = html;
 }
 
-// 红线管理弹窗：编辑当前生效清单（保存为本作品级红线，覆盖全局默认）。
+// Modal quản lý rào chắn chống văn phong AI & từ cấm của tác phẩm
 function redlineRowHtml(r = {}) {
   const kindOpts = ['word', 'phrase', 'regex'].map((k) =>
-    `<option value="${k}" ${(r.kind || 'phrase') === k ? 'selected' : ''}>${k === 'word' ? '慎用词' : k === 'phrase' ? '慎用句式' : '句式模式'}</option>`).join('');
+    `<option value="${k}" ${(r.kind || 'phrase') === k ? 'selected' : ''}>${k === 'word' ? 'Từ đơn' : k === 'phrase' ? 'Cụm từ' : 'Regex'}</option>`).join('');
   return `
     <div class="redline-row" data-redline-row>
       <div class="row">
         <select data-r-kind>${kindOpts}</select>
-        <label class="muted nowrap"><input type="checkbox" data-r-enabled ${r.enabled === false ? '' : 'checked'}> 启用</label>
-        <button class="btn small secondary" data-action="redline-del-row">删除</button>
+        <label class="muted nowrap"><input type="checkbox" data-r-enabled ${r.enabled === false ? '' : 'checked'}> Bật</label>
+        <button class="btn small secondary" data-action="redline-del-row">Xóa</button>
       </div>
-      <input data-r-pattern placeholder="词 / 句式 / 正则模式" value="${esc(r.pattern || '')}">
-      <input data-r-note placeholder="说明（可选）" value="${esc(r.note || '')}">
-      <input data-r-exceptions placeholder="豁免词（逗号分隔，如：眼眸,回眸,眸色）" value="${esc((r.exceptions || []).join(','))}">
+      <input data-r-pattern placeholder="Từ / cụm từ / biểu thức regex" value="${esc(r.pattern || '')}">
+      <input data-r-note placeholder="Ghi chú lý do cấm (tùy chọn)" value="${esc(r.note || '')}">
+      <input data-r-exceptions placeholder="Cụm miễn trừ, cách nhau bởi dấu phẩy (vd: không có linh khí, mất linh khí)" value="${esc((r.exceptions || []).join(', '))}">
     </div>`;
 }
 
 async function openRedlineManager() {
   const workId = state.workId || state.work?.id;
-  if (!workId) { toast('请先进入一部作品'); return; }
+  if (!workId) { toast('Hãy chọn một tác phẩm trước'); return; }
   let rows = [];
   try {
     const data = await api(`/novel/redlines?work_id=${workId}`);
     rows = data.redlines || [];
   } catch (e) {
-    toast('读取红线失败：' + e.message, 'error');
+    toast('Không tải được danh sách rào chắn: ' + e.message, 'error');
     return;
   }
   openModal({
-    title: '⚙️ 写作红线管理',
+    title: '⚙️ Quản lý Từ cấm & Rào chắn văn phong',
     body: `
-      <div class="muted mb-8">反 AI 腔扫描按此清单执行；豁免词用于「单字慎用词」的整词放行（如 眸 → 豁免 眼眸/回眸/眸色）。保存后成为本作品的红线清单（覆盖全局默认）。</div>
-      <div id="redline-rows">${rows.map((r) => redlineRowHtml(r)).join('') || '<div class="muted" id="redline-empty">暂无红线，点下方按钮添加</div>'}</div>
-      <div class="row mt-8"><button class="btn small secondary" data-action="redline-add-row">＋ 添加一条</button></div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="redline-save">保存清单</button>`,
+      <div class="muted mb-8">Hệ thống sẽ dùng danh sách này để cảnh báo AI và quét hậu kiểm bản thảo. Ô «Miễn trừ» dùng để cho phép cụm từ hợp lệ (tách nhau bằng dấu phẩy). Lưu sẽ tạo danh sách riêng cho tác phẩm này.</div>
+      <div id="redline-rows">${rows.map((r) => redlineRowHtml(r)).join('') || '<div class="muted" id="redline-empty">Chưa có quy tắc nào, bấm thêm bên dưới</div>'}</div>
+      <div class="row mt-8"><button class="btn small secondary" data-action="redline-add-row">＋ Thêm quy tắc</button></div>`,
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="redline-save">Lưu danh sách</button>`,
     large: true
   });
 }
@@ -4921,7 +5175,7 @@ function collectRedlineRows() {
     kind: row.querySelector('[data-r-kind]').value,
     pattern: row.querySelector('[data-r-pattern]').value.trim(),
     note: row.querySelector('[data-r-note]').value.trim(),
-    exceptions: row.querySelector('[data-r-exceptions]').value.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean),
+    exceptions: row.querySelector('[data-r-exceptions]').value.split(/[,，、]+/).map((s) => s.trim()).filter(Boolean),
     enabled: row.querySelector('[data-r-enabled]').checked
   })).filter((r) => r.pattern);
 }
@@ -4932,10 +5186,12 @@ async function saveRedlines() {
   try {
     await api('/novel/redlines', { method: 'PUT', body: { work_id: workId, entries: collectRedlineRows() } });
     closeModal();
-    toast('红线清单已保存', 'success');
+    state.aiContext = null;
+    toast('Đã lưu danh sách rào chắn văn phong', 'success');
     if (state.refTab === 'redlines') renderReference('redlines');
+    else if (state.view === 'settings' && state.settingsTab === 'style') await render();
   } catch (e) {
-    toast('保存失败：' + e.message, 'error');
+    toast('Lưu thất bại: ' + e.message, 'error');
   }
 }
 
@@ -5870,62 +6126,351 @@ async function finalizeHarnessOutput(r) {
 }
 
 // ---------- terms view ----------
+const WORLD_ENTRY_RECOMMENDED_CHARS = 600; // ponytail: khớp ngưỡng cảnh báo nạp AI từng mục; mở rộng đọc từ /api/novel/context nếu thêm config động.
+const MEMORY_RECOMMENDED_CHARS = 800;
+
+function worldBudgetMeta(text) {
+  const len = String(text || '').length;
+  const over = len > WORLD_ENTRY_RECOMMENDED_CHARS;
+  return {
+    len,
+    over,
+    cls: over ? 'warn' : 'ok',
+    text: over
+      ? `⚠️ ${len} ký tự (vượt mốc ${WORLD_ENTRY_RECOMMENDED_CHARS} — có thể bị cắt bớt khi AI tổng hợp ngữ cảnh)`
+      : `✓ ${len} / ${WORLD_ENTRY_RECOMMENDED_CHARS} ký tự (gọn, nạp AI trọn vẹn)`
+  };
+}
+
+function filterWorldEntries() {
+  const q = String(state.worldQuery || '').trim().toLowerCase();
+  const f = state.worldFilter || 'all';
+  const s = state.worldSort || 'priority';
+  const items = state.worldEntries.filter((w) => {
+    if (f === 'pinned' && !Number(w.is_pinned)) return false;
+    if (f === 'keyword' && Number(w.is_pinned)) return false;
+    if (f === 'over' && String(w.content || '').length <= WORLD_ENTRY_RECOMMENDED_CHARS) return false;
+    if (!q) return true;
+    return String(w.title || '').toLowerCase().includes(q)
+      || String(w.keywords || '').toLowerCase().includes(q)
+      || String(w.content || '').toLowerCase().includes(q);
+  });
+  return items.sort((a, b) => {
+    if (s === 'length') return String(b.content || '').length - String(a.content || '').length;
+    if (s === 'position') return (Number(a.position) || 0) - (Number(b.position) || 0) || (Number(b.priority ?? 50) - Number(a.priority ?? 50));
+    return (Number(b.priority ?? 50) - Number(a.priority ?? 50)) || (Number(a.position) || 0) - (Number(b.position) || 0) || a.id - b.id;
+  });
+}
+
+function renderWorldListHtml(items, activeId) {
+  if (!items.length) return '<div class="empty">Không có mục thế giới quan nào khớp bộ lọc.</div>';
+  return items.map((w) => {
+    const len = String(w.content || '').length;
+    const pinned = Number(w.is_pinned) === 1;
+    const prio = w.priority ?? 50;
+    const kwCount = String(w.keywords || '').split(/[,，]/).map((x) => x.trim()).filter(Boolean).length;
+    return `
+      <div class="world-item ${activeId === w.id ? 'active' : ''}" data-action="select-world-entry" data-id="${w.id}">
+        <div class="world-item-title">${pinned ? '📌 ' : ''}${esc(w.title || '(Chưa đặt tên)')}</div>
+        <div class="world-item-meta">
+          <span class="chip ${pinned ? 'ok' : ''}">${pinned ? 'Luôn nạp' : `${kwCount} từ khóa`}</span>
+          <span class="chip">Ưu tiên ${prio}</span>
+          <span class="${len > WORLD_ENTRY_RECOMMENDED_CHARS ? 'budget-warn' : ''}" style="${len > WORLD_ENTRY_RECOMMENDED_CHARS ? 'color:var(--warning);font-weight:600' : ''}">${len} ký tự</span>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function filterTermsList() {
+  const activeCat = state.currentCategoryId;
+  const q = String(state.termQuery || '').trim().toLowerCase();
+  return state.terms.filter((t) => {
+    if (activeCat !== 'all' && t.category_id !== activeCat) return false;
+    if (!q) return true;
+    return String(t.title || '').toLowerCase().includes(q)
+      || String(t.content || '').toLowerCase().includes(q)
+      || String(t.tags || '').toLowerCase().includes(q);
+  });
+}
+
+function renderTermListHtml(items, activeId) {
+  if (!items.length) {
+    const inCat = state.currentCategoryId !== 'all';
+    return `<div class="muted" style="padding:12px 6px">${inCat ? 'Không có mục nào khớp trong nhóm này.' : 'Chưa có mục từ điển nào.'}${inCat ? ' <button class="btn small secondary mt-8" data-action="select-category" data-id="all">Xem tất cả nhóm</button>' : ''}</div>`;
+  }
+  const catMap = state.currentCategoryId === 'all' ? new Map(state.categories.map((c) => [c.id, c.name])) : null;
+  return items.map((t) => {
+    const catName = catMap && t.category_id ? catMap.get(t.category_id) : '';
+    return `
+    <div class="term-item ${activeId === t.id ? 'active' : ''}" data-action="select-term" data-id="${t.id}">
+      <b>${esc(t.title)}</b>
+      ${catName ? `<span class="chip" style="font-size:10.5px;padding:1px 6px">${esc(catName)}</span>` : ''}
+      <span class="muted grow" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.tags || '')}</span>
+    </div>`;
+  }).join('');
+}
+
+function collectCharacterTags() {
+  const set = new Set();
+  for (const c of state.characters) {
+    String(c.tags || '').split(/[,，]/).map((t) => t.trim()).filter(Boolean).forEach((t) => set.add(t));
+  }
+  return [...set];
+}
+
+function charCompleteness(c) {
+  const checks = [
+    ['identity', 'Thân phận'],
+    ['appearance', 'Ngoại hình'],
+    ['personality', 'Tính cách'],
+    ['background', 'Lai lịch'],
+    ['status', 'Trạng thái'],
+    ['system_prompt', 'AI Prompt'],
+  ];
+  const missing = checks.filter(([k]) => !String(c?.[k] || '').trim()).map(([, lbl]) => lbl);
+  return { score: checks.length - missing.length, total: checks.length, missing };
+}
+
+function characterRelationSet() {
+  const linked = new Set();
+  for (const r of state.relations || []) {
+    linked.add(Number(r.from_character_id));
+    linked.add(Number(r.to_character_id));
+  }
+  return linked;
+}
+
+function activeForcedCharIds() {
+  const activeChapter = state.chapters.find((c) => c.id === state.currentChapterId) || null;
+  return new Set(String(activeChapter?.context_character_ids || '').split(',').map((s) => Number(s)).filter((n) => Number.isFinite(n) && n > 0));
+}
+
+function filterCharactersList() {
+  const q = String(state.characterQuery || '').trim().toLowerCase();
+  const tag = String(state.characterTagFilter || '').trim().toLowerCase();
+  const scope = state.charScopeFilter || 'all';
+  const forcedIds = scope === 'pinned' ? activeForcedCharIds() : null;
+  const linkedIds = scope === 'unlinked' ? characterRelationSet() : null;
+  const sceneSet = scope === 'scene' ? new Set((state.charSceneIds || []).map(Number)) : null;
+  return state.characters.filter((c) => {
+    if (scope === 'pinned' && !forcedIds.has(c.id)) return false;
+    if (scope === 'incomplete' && charCompleteness(c).missing.length === 0) return false;
+    if (scope === 'unlinked' && linkedIds.has(c.id)) return false;
+    if (scope === 'scene' && !sceneSet.has(Number(c.id))) return false;
+    if (tag) {
+      const tags = String(c.tags || '').split(/[,，]/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+      if (!tags.includes(tag)) return false;
+    }
+    if (!q) return true;
+    return String(c.name || '').toLowerCase().includes(q)
+      || String(c.identity || '').toLowerCase().includes(q)
+      || String(c.aliases || '').toLowerCase().includes(q)
+      || String(c.tags || '').toLowerCase().includes(q)
+      || String(c.personality || '').toLowerCase().includes(q);
+  });
+}
+
+function renderCharacterListHtml(items, activeId, forcedIds = new Set()) {
+  if (!items.length) return '<div class="muted" style="padding:10px 4px">Không tìm thấy nhân vật nào</div>';
+  const sceneSet = state.charSceneChapterId === state.currentChapterId ? new Set((state.charSceneIds || []).map(Number)) : new Set();
+  return items.map((c) => {
+    const aliasCount = String(c.aliases || '').split(/[,，]/).map((x) => x.trim()).filter(Boolean).length;
+    const pinned = forcedIds.has(c.id);
+    const comp = charCompleteness(c);
+    const inScene = sceneSet.has(Number(c.id));
+    return `
+      <div class="character-card ${activeId === c.id ? 'active' : ''}" data-action="select-character" data-id="${c.id}">
+        <span class="avatar" style="background:${esc(c.avatar_color || '#8b5cf6')}">${esc((c.name || '?').slice(0, 1))}</span>
+        <div class="grow" style="min-width:0">
+          <div class="row" style="gap:4px">
+            <b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.name)}</b>
+            ${pinned ? '<span title="Đang ghim vào chương hiện tại">📌</span>' : ''}
+            ${inScene ? '<span title="Được chọn tự động vào ngữ cảnh chương hiện tại">⚡</span>' : ''}
+            ${comp.missing.length ? `<span class="chip warn" style="font-size:10px;padding:1px 5px" title="Thiếu: ${esc(comp.missing.join(', '))}">${comp.score}/${comp.total}</span>` : ''}
+            ${aliasCount ? `<span class="chip" style="font-size:10.5px;padding:1px 6px">${aliasCount} bí danh</span>` : ''}
+          </div>
+          <div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.identity || '')}</div>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+async function loadCharScenePreview(activateScope = true) {
+  const activeChapter = state.chapters.find((c) => c.id === state.currentChapterId) || null;
+  if (!activeChapter || !state.workId) {
+    toast('Hãy chọn một chương ở Dàn ý hoặc Soạn thảo trước', 'warn');
+    return;
+  }
+  const ctx = await api(`/novel/context?work_id=${state.workId}&chapter_id=${activeChapter.id}`);
+  state.charSceneIds = (ctx.scene_characters || []).map((c) => Number(c.id));
+  state.charSceneChapterId = activeChapter.id;
+  if (activateScope) state.charScopeFilter = 'scene';
+  toast(`Chương «${activeChapter.title}» chọn ${state.charSceneIds.length} nhân vật (đã lọc vai tương lai)`, 'success');
+  await render();
+}
+
 async function renderTerms(content) {
+  const mode = state.termsMode === 'glossary' ? 'glossary' : 'world';
+  const modeBarHtml = `
+    <div class="terms-mode-bar">
+      <div class="terms-mode-tabs">
+        <button class="terms-mode-btn ${mode === 'world' ? 'active' : ''}" data-action="set-terms-mode" data-mode="world">🌐 Thế giới quan (AI) (${state.worldEntries.length})</button>
+        <button class="terms-mode-btn ${mode === 'glossary' ? 'active' : ''}" data-action="set-terms-mode" data-mode="glossary">📖 Từ điển thuật ngữ (${state.terms.length})</button>
+      </div>
+      <div class="muted" style="font-size:12px">${mode === 'world'
+        ? 'Mục được ghim hoặc khớp từ khóa sẽ tự động nạp vào ngữ cảnh khi AI viết'
+        : 'Dùng để gắn liên kết và xem chú giải nhanh ngay trong nội dung chương'}</div>
+    </div>`;
+
+  if (mode === 'world') {
+    const items = filterWorldEntries();
+    if (!state.currentWorldEntryId && items.length) state.currentWorldEntryId = items[0].id;
+    const selected = state.worldEntries.find((w) => w.id === state.currentWorldEntryId) || null;
+    const pinnedCount = state.worldEntries.filter((w) => Number(w.is_pinned) === 1).length;
+    const kwCount = state.worldEntries.length - pinnedCount;
+    const overCount = state.worldEntries.filter((w) => String(w.content || '').length > WORLD_ENTRY_RECOMMENDED_CHARS).length;
+    const wf = state.worldFilter || 'all';
+    const ws = state.worldSort || 'priority';
+    const bm = selected ? worldBudgetMeta(selected.content) : null;
+
+    content.innerHTML = `
+      ${modeBarHtml}
+      <div class="world-layout">
+        <div class="panel world-list-panel">
+          <div class="row mb-8" style="gap:6px;flex-wrap:wrap">
+            <b>Danh sách mục AI</b>
+            <div class="grow"></div>
+            <button class="btn small secondary" data-action="preview-world-activation" title="Mô phỏng mục Thế giới quan & Thuật ngữ tự động kích hoạt cho một chương">🧪 Kiểm kích hoạt</button>
+            <button class="btn small" data-action="new-world-entry">＋ Tạo mới</button>
+          </div>
+          <input id="world-search" class="mb-8" placeholder="Tìm theo tên, từ khóa, nội dung..." value="${esc(state.worldQuery || '')}">
+          <div class="filter-pills">
+            <button class="chip-filter ${wf === 'all' ? 'active' : ''}" data-action="world-filter" data-filter="all">Tất cả (${state.worldEntries.length})</button>
+            <button class="chip-filter ${wf === 'pinned' ? 'active' : ''}" data-action="world-filter" data-filter="pinned">📌 Luôn nạp (${pinnedCount})</button>
+            <button class="chip-filter ${wf === 'keyword' ? 'active' : ''}" data-action="world-filter" data-filter="keyword">🔑 Từ khóa (${kwCount})</button>
+            <button class="chip-filter ${wf === 'over' ? 'active' : ''}" data-action="world-filter" data-filter="over">⚠ Quá dài (${overCount})</button>
+          </div>
+          <div class="row mb-8" style="gap:6px;font-size:12px">
+            <span class="muted">Sắp xếp:</span>
+            <select id="world-sort-select" style="flex:1;padding:3px 6px;font-size:12px">
+              <option value="priority" ${ws === 'priority' ? 'selected' : ''}>Độ ưu tiên (cao → thấp)</option>
+              <option value="position" ${ws === 'position' ? 'selected' : ''}>Thứ tự vị trí</option>
+              <option value="length" ${ws === 'length' ? 'selected' : ''}>Độ dài nội dung</option>
+            </select>
+          </div>
+          <div id="world-entry-list" style="overflow-y:auto;flex:1;min-height:0">
+            ${renderWorldListHtml(items, selected?.id)}
+          </div>
+        </div>
+        <div class="panel world-detail-panel">
+          ${selected ? `
+            <div id="world-detail-form" data-id="${selected.id}">
+              <div class="row mb-12" style="flex-wrap:wrap;gap:6px">
+                <h3 style="margin:0;flex:1;min-width:180px">${esc(selected.title)}</h3>
+                <button class="btn small secondary" data-action="world-entry-versions" data-id="${selected.id}" title="Xem lịch sử chỉnh sửa & khôi phục phiên bản cũ">🕘 Lịch sử</button>
+                <button class="btn small secondary" data-action="sync-world-to-term" data-id="${selected.id}" title="Tạo hoặc cập nhật mục tương ứng trong Từ điển thuật ngữ">⇄ Chép sang Thuật ngữ</button>
+                <button class="btn small danger" data-action="delete-world-entry" data-id="${selected.id}">Xóa</button>
+                <button class="btn small" data-action="save-world-inline" data-id="${selected.id}">💾 Lưu thay đổi</button>
+              </div>
+              <div class="ai-budget-bar ${bm.cls} mb-12" data-budget-for="world">
+                <span>${bm.text}</span>
+                <span class="muted">Độ ưu tiên hiện tại: ${selected.priority ?? 50}</span>
+              </div>
+              <div class="form-grid">
+                <div class="field full">
+                  <label>Tên mục thế giới quan</label>
+                  <input id="world-inline-title" value="${esc(selected.title || '')}" placeholder="Ví dụ: Quy tắc linh khí / Địa lý Nam Uyên">
+                </div>
+                <div class="field full">
+                  <label>Từ khóa kích hoạt (cách nhau bằng dấu phẩy)</label>
+                  <input id="world-inline-keywords" value="${esc(selected.keywords || '')}" placeholder="ví dụ: Nam Uyên, thủy lộ, kinh thành">
+                </div>
+                <div class="field">
+                  <label>Độ ưu tiên nạp AI (0–100)</label>
+                  <input id="world-inline-priority" type="number" min="0" max="100" value="${selected.priority ?? 50}" title="90–100: Luật thế giới cốt lõi; 50–80: Địa danh, thế lực">
+                </div>
+                <div class="field">
+                  <label>Thứ tự sắp xếp</label>
+                  <input id="world-inline-position" type="number" value="${selected.position ?? 0}">
+                </div>
+                <div class="field full">
+                  <label class="row" style="gap:8px;cursor:pointer">
+                    <input id="world-inline-pinned" type="checkbox" ${Number(selected.is_pinned) ? 'checked' : ''}>
+                    <span>📌 Luôn nạp cố định vào ngữ cảnh AI (bỏ qua lọc từ khóa)</span>
+                  </label>
+                </div>
+                <div class="field full">
+                  <label>Nội dung chi tiết nạp cho AI</label>
+                  <textarea id="world-inline-content" rows="13" placeholder="Viết súc tích các quy tắc, tên riêng, số liệu để AI tuân thủ...">${esc(selected.content || '')}</textarea>
+                </div>
+              </div>
+            </div>
+          ` : '<div class="empty">Chọn một mục bên trái để chỉnh sửa, hoặc bấm «＋ Tạo mới» để thêm mục thế giới quan đầu tiên.</div>'}
+        </div>
+      </div>`;
+    return;
+  }
+
   const categories = state.categories;
   const terms = state.terms;
   const activeCat = state.currentCategoryId;
-  const filtered = terms.filter((t) => activeCat === 'all' || t.category_id === activeCat);
+  const filtered = filterTermsList();
   const selected = state.currentTermId ? terms.find((t) => t.id === state.currentTermId) || null : null;
-  // F-28：分类计数预建 Map，避免每个分类都对 terms 全量 filter。
   const countByCat = new Map();
   for (const t of terms) countByCat.set(t.category_id, (countByCat.get(t.category_id) || 0) + 1);
+  const selectedCatObj = selected && selected.category_id ? categories.find((c) => c.id === selected.category_id) : null;
 
   content.innerHTML = `
+    ${modeBarHtml}
     <div class="terms-layout">
       <div class="panel">
         <div class="row mb-8">
-          <b>分类</b>
+          <b>Nhóm danh mục</b>
           <div class="grow"></div>
-          <button class="btn small" data-action="new-category">＋</button>
+          <button class="btn small" data-action="new-category" title="Tạo nhóm danh mục mới">＋</button>
         </div>
-        <div class="category-item ${activeCat === 'all' ? 'active' : ''}" data-action="select-category" data-id="all">全部 <span class="muted">(${terms.length})</span></div>
+        <div class="category-item ${activeCat === 'all' ? 'active' : ''}" data-action="select-category" data-id="all">Tất cả <span class="muted">(${terms.length})</span></div>
         ${categories.map((c) => `
           <div class="category-item ${activeCat === c.id ? 'active' : ''}" data-action="select-category" data-id="${c.id}">
             <span class="category-dot" style="background:${esc(c.color)}"></span>
             <span class="grow">${esc(c.name)}</span>
             <span class="muted">(${countByCat.get(c.id) || 0})</span>
-            <button class="btn small danger" data-action="delete-category" data-id="${c.id}">删</button>
+            <span class="category-actions">
+              <button class="btn small secondary" data-action="edit-category" data-id="${c.id}" title="Sửa nhóm">✎</button>
+              <button class="btn small danger" data-action="delete-category" data-id="${c.id}" title="Xóa nhóm">✕</button>
+            </span>
           </div>
         `).join('')}
-        <div class="mt-12" style="display:flex;gap:6px"><button class="btn small secondary" data-action="new-term">＋ 新建词条</button><button class="btn small secondary" data-action="ai-gen-terms-new" title="AI 生成词条（可一次生成多条）">✨ AI 词条</button></div>
+        <div class="mt-12" style="display:flex;flex-wrap:wrap;gap:6px">
+          <button class="btn small secondary" data-action="new-term">＋ Tạo từ điển</button>
+          <button class="btn small secondary" data-action="ai-gen-terms-new" title="Nhờ AI gợi ý nhiều mục thiết lập mới">✨ AI Gợi ý</button>
+        </div>
       </div>
       <div class="panel terms-list">
-        <div class="mb-8"><input id="term-search" placeholder="搜索词条..." value=""></div>
-        <div id="term-list">
-          ${filtered.length ? filtered.map((t) => `
-            <div class="term-item ${selected && selected.id === t.id ? 'active' : ''}" data-action="select-term" data-id="${t.id}">
-              <b>${esc(t.title)}</b>
-              <span class="muted grow" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.tags || '')}</span>
-            </div>
-          `).join('') : '<div class="muted">暂无词条</div>'}
-        </div>
+        <div class="mb-8"><input id="term-search" placeholder="Tìm trong nhóm đang chọn..." value="${esc(state.termQuery || '')}"></div>
+        <div id="term-list">${renderTermListHtml(filtered, selected?.id)}</div>
       </div>
       <div class="panel terms-detail">
         ${selected ? `
-          <div class="row mb-8">
-            <h3 style="margin:0">${esc(selected.title)}</h3>
-            <div class="grow"></div>
-            <button class="btn small secondary" data-action="edit-term" data-id="${selected.id}">编辑</button>
-            <button class="btn small danger" data-action="delete-term" data-id="${selected.id}">删除</button>
+          <div class="row mb-8" style="flex-wrap:wrap;gap:6px">
+            <h3 style="margin:0;flex:1;min-width:160px">${esc(selected.title)}</h3>
+            <button class="btn small secondary" data-action="promote-term-to-world" data-id="${selected.id}" title="Đưa sang mục Thế giới quan để AI tự động nạp khi viết">🌐 Đưa vào Thế giới quan (AI)</button>
+            <button class="btn small secondary" data-action="edit-term" data-id="${selected.id}">Sửa</button>
+            <button class="btn small danger" data-action="delete-term" data-id="${selected.id}">Xóa</button>
           </div>
-          <div class="muted mb-8">标签：${selected.tags ? selected.tags.split(',').map((t) => `<span class="chip">${esc(t.trim())}</span>`).join(' ') : '无'}</div>
-          <div class="card">${esc(selected.content || '暂无详细介绍')}</div>
-        ` : '<div class="empty">选择左侧词条查看详情</div>'}
+          <div class="muted mb-8" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+            ${selectedCatObj ? `<span class="chip"><span class="category-dot" style="background:${esc(selectedCatObj.color)};display:inline-block;margin-right:4px"></span>${esc(selectedCatObj.name)}</span>` : '<span class="chip">Chưa phân nhóm</span>'}
+            <span>Thẻ: ${selected.tags ? selected.tags.split(/[,，]/).map((t) => `<span class="chip">${esc(t.trim())}</span>`).join(' ') : 'Chưa gắn thẻ'}</span>
+          </div>
+          <div class="card" style="white-space:pre-wrap;line-height:1.7">${esc(selected.content || 'Chưa có mô tả chi tiết')}</div>
+        ` : '<div class="empty">Chọn một mục từ điển bên trái để xem chi tiết</div>'}
       </div>
     </div>`;
 }
 
 async function openTermDetail(termId) {
+  state.termsMode = 'glossary';
+  try { localStorage.setItem('ns_terms_mode', 'glossary'); } catch (_) {}
   goView('terms');
   state.currentTermId = termId;
   setActiveNav();
@@ -5934,92 +6479,330 @@ async function openTermDetail(termId) {
 
 // ---------- characters view ----------
 async function renderCharacters(content) {
-  const characters = state.characters;
-  const selected = state.currentCharacterId ? characters.find((c) => c.id === state.currentCharacterId) || null : null;
+  const allTags = collectCharacterTags();
+  const activeChapter = state.chapters.find((c) => c.id === state.currentChapterId) || null;
+  const forcedIds = activeForcedCharIds();
+  const linkedIds = characterRelationSet();
+  const incompleteCount = state.characters.filter((c) => charCompleteness(c).missing.length > 0).length;
+  const unlinkedCount = state.characters.filter((c) => !linkedIds.has(c.id)).length;
+  const filtered = filterCharactersList();
+  const selected = state.currentCharacterId ? state.characters.find((c) => c.id === state.currentCharacterId) || null : null;
+  const selectedComp = selected ? charCompleteness(selected) : null;
   const relations = state.relations.filter((r) => selected && (r.from_character_id === selected.id || r.to_character_id === selected.id));
-  // F-28：预建 (plotline_id,character_id)→记录 Map，渲染剧情线级状态时 O(1) 查询。
   const pcByKey = new Map();
   for (const p of state.plotlineCharacters) pcByKey.set(`${p.plotline_id}_${p.character_id}`, p);
+  const aliasList = selected ? String(selected.aliases || '').split(/[,，]/).map((x) => x.trim()).filter(Boolean) : [];
+  const tagList = selected ? String(selected.tags || '').split(/[,，]/).map((x) => x.trim()).filter(Boolean) : [];
 
   content.innerHTML = `
     <div class="characters-layout">
       <div class="panel characters-list">
         <div class="row mb-8">
-          <b>角色</b>
+          <b>Nhân vật (${state.characters.length})</b>
           <div class="grow"></div>
-          <button class="btn small secondary" data-action="ai-gen-characters-new" title="AI 生成角色（完整档案，可一次生成多个）">✨ AI</button>
-          <button class="btn small" data-action="new-character">＋</button>
+          <button class="btn small secondary" data-action="char-preview-scene" title="Xem nhanh những nhân vật nào được AI tự động chọn cho chương đang mở">🧪 Cảnh</button>
+          <button class="btn small secondary" data-action="batch-import-characters" title="Nhập lô nhiều nhân vật (JSON/văn bản) hoặc để AI tạo nối tiếp nhiều lô nhỏ">📥 Nhập lô</button>
+          <button class="btn small secondary" data-action="ai-gen-characters-new" title="AI tạo hồ sơ nhân vật mới (3–8 vai/lượt)">✨ AI</button>
+          <button class="btn small" data-action="new-character" title="Thêm nhân vật mới">＋</button>
         </div>
-        <input id="character-search" placeholder="搜索角色..." class="mb-8">
-        <div id="character-list">
-          ${characters.map((c) => `
-            <div class="character-card ${selected && selected.id === c.id ? 'active' : ''}" data-action="select-character" data-id="${c.id}">
-              <span class="avatar" style="background:${esc(c.avatar_color || '#8b5cf6')}">${esc((c.name || '?').slice(0, 1))}</span>
-              <div class="grow">
-                <div><b>${esc(c.name)}</b></div>
-                <div class="muted" style="font-size:12px">${esc(c.identity || '')}</div>
-              </div>
-            </div>
-          `).join('') || '<div class="muted">暂无角色</div>'}
+        <div class="row mb-8" style="gap:6px">
+          <input id="character-search" class="grow" placeholder="Tìm tên, thân phận, bí danh, thẻ..." value="${esc(state.characterQuery || '')}">
+          <select id="char-scope-filter" style="max-width:160px">
+            <option value="all" ${state.charScopeFilter === 'all' ? 'selected' : ''}>Tất cả (${state.characters.length})</option>
+            <option value="pinned" ${state.charScopeFilter === 'pinned' ? 'selected' : ''}>📌 Ghim chương (${forcedIds.size})</option>
+            <option value="scene" ${state.charScopeFilter === 'scene' ? 'selected' : ''}>⚡ Khớp chương (${state.charSceneChapterId === state.currentChapterId ? state.charSceneIds.length : '…'})</option>
+            <option value="incomplete" ${state.charScopeFilter === 'incomplete' ? 'selected' : ''}>⚠ Thiếu hồ sơ (${incompleteCount})</option>
+            <option value="unlinked" ${state.charScopeFilter === 'unlinked' ? 'selected' : ''}>🧩 Chưa nối QH (${unlinkedCount})</option>
+          </select>
+        </div>
+        ${allTags.length ? `
+          <div class="filter-pills" style="max-height:74px;overflow-y:auto">
+            <button class="chip-filter ${!state.characterTagFilter ? 'active' : ''}" data-action="char-tag-filter" data-tag="">Tất cả</button>
+            ${allTags.map((t) => `<button class="chip-filter ${state.characterTagFilter === t ? 'active' : ''}" data-action="char-tag-filter" data-tag="${esc(t)}">${esc(t)}</button>`).join('')}
+          </div>
+        ` : ''}
+        <div id="character-list" style="overflow-y:auto;flex:1;min-height:0">
+          ${renderCharacterListHtml(filtered, selected?.id, forcedIds)}
         </div>
       </div>
-      <div class="panel">
+      <div class="panel" style="overflow-y:auto">
         ${selected ? `
-          <div class="row mb-12">
-            <h3 style="margin:0">${esc(selected.name)}</h3>
-            <div class="grow"></div>
-            <button class="btn secondary small" data-action="edit-character" data-id="${selected.id}">编辑档案</button>
-            <button class="btn secondary small" data-action="char-status-events" data-id="${selected.id}" title="查看该角色相关事件，一键同步为当前状态">⏱ 状态事件</button>
-            <button class="btn small" data-action="add-relation">＋ 关系</button>
-            <button class="btn small danger" data-action="delete-character" data-id="${selected.id}">删除</button>
+          <div class="row mb-12" style="flex-wrap:wrap;gap:8px">
+            <span class="avatar" style="background:${esc(selected.avatar_color || '#8b5cf6')};width:36px;height:36px;font-size:15px">${esc((selected.name || '?').slice(0, 1))}</span>
+            <div class="grow">
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <h3 style="margin:0">${esc(selected.name)}</h3>
+                <span class="chip ${selectedComp.missing.length ? 'warn' : 'ok'}" title="${selectedComp.missing.length ? 'Thiếu: ' + esc(selectedComp.missing.join(', ')) : 'Hồ sơ đủ 6 mục cốt lõi'}">Hồ sơ ${selectedComp.score}/${selectedComp.total}${selectedComp.missing.length ? ' · Thiếu ' + esc(selectedComp.missing.join(', ')) : ''}</span>
+              </div>
+              <div class="row mt-4" style="flex-wrap:wrap;gap:4px">
+                ${tagList.map((t) => `<span class="chip">${esc(t)}</span>`).join('')}
+                ${aliasList.map((a) => `<span class="chip ok">Bí danh: ${esc(a)}</span>`).join('')}
+              </div>
+            </div>
+            <button class="btn secondary small" data-action="edit-character" data-id="${selected.id}">✏️ Sửa hồ sơ & Khối AI</button>
+            <button class="btn secondary small" data-action="char-status-events" data-id="${selected.id}" title="Xem nhật ký sự kiện và đồng bộ thành trạng thái hiện tại">⏱ Sự kiện trạng thái</button>
+            <button class="btn small" data-action="add-relation">＋ Quan hệ</button>
+            <button class="btn small danger" data-action="delete-character" data-id="${selected.id}">Xóa</button>
           </div>
+
+          <div class="card mb-12" style="border-left:3px solid var(--primary)">
+            <div class="row" style="flex-wrap:wrap;gap:8px">
+              <div class="char-section-badge" style="margin:0">Cấu hình AI & Ghim vào chương</div>
+              <div class="grow"></div>
+              ${activeChapter ? `
+                <label class="row" style="gap:6px;cursor:pointer;font-size:13px">
+                  <input type="checkbox" data-action="context-char-toggle" data-id="${selected.id}" ${forcedIds.has(selected.id) ? 'checked' : ''}>
+                  <span>📌 Ghim bắt buộc vào chương «${esc(activeChapter.title)}»</span>
+                </label>
+              ` : '<span class="muted" style="font-size:12px">Chưa mở chương nào để ghim trực tiếp (chọn chương trong Soạn thảo hoặc Dàn ý)</span>'}
+            </div>
+            <div class="grid cols-2 mt-8">
+              <div>
+                <div class="muted" style="font-size:12px">Lời nhắc hệ thống (system_prompt)</div>
+                <div style="white-space:pre-wrap;font-size:13px">${esc(selected.system_prompt || 'Chưa thiết lập')}</div>
+              </div>
+              <div>
+                <div class="muted" style="font-size:12px">Câu thoại mẫu (mes_example)</div>
+                <div style="white-space:pre-wrap;font-size:13px">${esc(selected.mes_example || 'Chưa thiết lập')}</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="char-section-badge">Hồ sơ cốt truyện</div>
           <div class="grid cols-2 mb-12">
-            <div class="card"><div class="muted">身份</div><div>${esc(selected.identity || '未填写')}</div></div>
-            <div class="card"><div class="muted">当前状态</div><div>${esc(selected.status || '未填写')}</div></div>
+            <div class="card"><div class="muted">Thân phận / Vai trò</div><div>${esc(selected.identity || 'Chưa điền')}</div></div>
+            <div class="card"><div class="muted">Trạng thái hiện tại</div><div>${esc(selected.status || 'Chưa điền')}</div></div>
           </div>
-          <div class="card mb-12"><div class="muted mb-8">外貌</div><div>${esc(selected.appearance || '未填写')}</div></div>
-          <div class="card mb-12"><div class="muted mb-8">性格</div><div>${esc(selected.personality || '未填写')}</div></div>
-          <div class="card mb-12"><div class="muted mb-8">背景</div><div>${esc(selected.background || '未填写')}</div></div>
+          <div class="card mb-12"><div class="muted mb-8">Ngoại hình</div><div style="white-space:pre-wrap">${esc(selected.appearance || 'Chưa điền')}</div></div>
+          <div class="card mb-12"><div class="muted mb-8">Tính cách</div><div style="white-space:pre-wrap">${esc(selected.personality || 'Chưa điền')}</div></div>
+          <div class="card mb-12"><div class="muted mb-8">Lai lịch / Xuất thân</div><div style="white-space:pre-wrap">${esc(selected.background || 'Chưa điền')}</div></div>
+
           <div class="card mb-12">
-            <div class="card-head"><span class="card-title">人物关系</span></div>
+            <div class="card-head"><span class="card-title">Quan hệ nhân vật (${relations.length})</span></div>
             ${relations.length ? relations.map((r) => {
-              const otherId = r.from_character_id === selected.id ? r.to_character_id : r.from_character_id;
+              const outgoing = Number(r.from_character_id) === Number(selected.id);
+              const otherId = outgoing ? r.to_character_id : r.from_character_id;
               const other = state.characters.find((c) => c.id === otherId);
-              return `<div class="row tree-item">
-                <span>${esc(selected.name)}</span>
-                <span class="chip">${esc(r.relation || '相关')}</span>
-                <span>${esc(other ? other.name : '未知')}</span>
+              const otherBtn = other ? `<button class="rel-jump-btn" data-action="select-character" data-id="${other.id}" title="Mở hồ sơ ${esc(other.name)}">${esc(other.name)}</button>` : '<span>Chưa rõ</span>';
+              return `<div class="row tree-item" style="flex-wrap:wrap;gap:6px">
+                ${outgoing
+                  ? `<span>${esc(selected.name)}</span><span class="chip">${esc(r.relation || 'Liên quan')}</span><span>→</span>${otherBtn}`
+                  : `${otherBtn}<span class="chip">${esc(r.relation || 'Liên quan')}</span><span>→</span><span>${esc(selected.name)}</span>`}
                 <span class="grow muted">${esc(r.description || '')}</span>
-                <button class="btn small danger" data-action="delete-relation" data-id="${r.id}">删</button>
+                <button class="btn small secondary" data-action="edit-relation" data-id="${r.id}">Sửa</button>
+                <button class="btn small danger" data-action="delete-relation" data-id="${r.id}">Xóa</button>
               </div>`;
-            }).join('') : '<div class="muted">暂无关系</div>'}
+            }).join('') : '<div class="muted">Chưa có quan hệ nào</div>'}
           </div>
           <div class="card">
-            <div class="card-head"><span class="card-title">剧情线级状态</span></div>
+            <div class="card-head"><span class="card-title">Trạng thái theo Tuyến truyện</span></div>
             ${state.plotlines.length ? state.plotlines.map((p) => {
               const pc = pcByKey.get(`${p.id}_${selected.id}`);
               return `<div class="row tree-item">
-                <span class="chip ${p.kind === 'side' ? 'warn' : ''}">${esc(p.title)}</span>
-                <span class="grow muted">${esc(pc ? (pc.status + (pc.notes ? ' — ' + pc.notes : '')) : '未记录')}</span>
-                <button class="btn small secondary" data-action="edit-plotline-char" data-char="${selected.id}" data-plot="${p.id}">${pc ? '编辑' : '添加'}</button>
+                <span class="chip ${p.kind === 'side' ? 'warn' : 'ok'}">${esc(plotlineDisplayTitle(p))}</span>
+                <span class="grow muted">${esc(pc ? (pc.status + (pc.notes ? ' — ' + pc.notes : '')) : 'Chưa ghi nhận')}</span>
+                <button class="btn small secondary" data-action="edit-plotline-char" data-char="${selected.id}" data-plot="${p.id}">${pc ? 'Sửa' : 'Thêm'}</button>
               </div>`;
-            }).join('') : '<div class="muted">暂无剧情线</div>'}
+            }).join('') : '<div class="muted">Chưa có tuyến truyện nào</div>'}
           </div>
-        ` : '<div class="empty">选择左侧角色查看详情</div>'}
+
+          <div class="card mt-12" id="char-knowledge-card" style="border-left:3px solid var(--ok, #10b981)">
+            <div class="card-head">
+              <span class="card-title">🧠 Ký ức & Tri thức riêng của nhân vật</span>
+              <span class="muted" style="font-size:12px">Ưu tiên nạp vào ngữ cảnh khi nhân vật này xuất hiện</span>
+            </div>
+            <div id="char-knowledge-body" class="muted" style="font-size:13px">Đang tải ký ức riêng…</div>
+          </div>
+        ` : '<div class="empty">Chọn một nhân vật bên trái để xem hồ sơ và cấu hình AI</div>'}
       </div>
     </div>`;
+  if (selected) void loadCharacterKnowledgeCard(selected.id);
+}
+
+const CHAR_KNOWLEDGE_LABELS = {
+  known: ['Đã biết', 'ok'],
+  unknown: ['Bị giấu / Chưa biết', 'warn'],
+  suspected: ['Nghi ngờ', ''],
+  false_belief: ['Hiểu nhầm', 'danger'],
+};
+
+async function loadCharacterKnowledgeCard(charId) {
+  const box = $('#char-knowledge-body');
+  if (!box || !state.workId || !charId) return;
+  try {
+    const data = await api(`/novel/state/knowledge?work_id=${state.workId}&character_id=${charId}`);
+    const curBox = $('#char-knowledge-body');
+    if (!curBox || Number(state.currentCharacterId) !== Number(charId)) return;
+    const rows = Array.isArray(data.knowledge) ? data.knowledge : [];
+    const listHtml = rows.length
+      ? rows.map((k) => {
+          const [lbl, cls] = CHAR_KNOWLEDGE_LABELS[k.state] || [k.state, ''];
+          const chLabel = Number(k.learned_chapter_index) > 0 ? `Từ Ch.${Number(k.learned_chapter_index) + 1}` : 'Từ đầu';
+          return `<div class="row tree-item" style="gap:6px;flex-wrap:wrap">
+            <span class="chip ${cls}">${esc(lbl)}</span>
+            <b>${esc(k.fact_key)}</b>
+            <span class="chip">${esc(chLabel)}</span>
+            ${k.note ? `<span class="grow muted">${esc(k.note)}</span>` : '<span class="grow"></span>'}
+            <button class="btn small danger" data-action="char-knowledge-del" data-id="${Number(k.id)}" data-char="${Number(charId)}">Xóa</button>
+          </div>`;
+        }).join('')
+      : '<div class="muted mb-8">Chưa có ký ức / tri thức riêng nào. Thêm bên dưới để AI nhớ chính xác nhân vật này biết hoặc không biết điều gì.</div>';
+
+    curBox.innerHTML = `
+      ${listHtml}
+      <div class="row mt-8" style="gap:6px;flex-wrap:wrap">
+        <select id="ck-state" style="max-width:165px">
+          <option value="known">Đã biết (known)</option>
+          <option value="unknown">Bị giấu / Chưa biết</option>
+          <option value="suspected">Nghi ngờ</option>
+          <option value="false_belief">Hiểu nhầm</option>
+        </select>
+        <input id="ck-key" class="grow" placeholder="Khóa sự kiện/bí mật (vd: secret:ham_vang_bac)">
+        <input id="ck-ch" type="number" min="1" placeholder="Chương # (vd: 11)" style="max-width:130px" value="${activeChapterPosForCk()}">
+        <input id="ck-note" class="grow" placeholder="Ghi chú ngữ cảnh/ký ức chi tiết...">
+        <button class="btn small" data-action="char-knowledge-add" data-char="${Number(charId)}">＋ Lưu ký ức</button>
+      </div>`;
+  } catch (e) {
+    const curBox = $('#char-knowledge-body');
+    if (curBox) curBox.innerHTML = `<div class="muted">Không tải được ký ức riêng: ${esc(e.message)}</div>`;
+  }
+}
+
+function activeChapterPosForCk() {
+  const ch = state.chapters.find((c) => Number(c.id) === Number(state.currentChapterId));
+  return ch ? Number(ch.position) + 1 : 1;
+}
+
+function openBatchCharactersModal() {
+  const plOpts = ['<option value="">(Không gán cố định tuyến)</option>', ...state.plotlines.map((p) => `<option value="${p.id}">${esc(plotlineDisplayTitle(p))}</option>`)].join('');
+  openModal({
+    title: '📥 Nhập lô / Tạo nhiều nhân vật cho tuyến truyện lớn',
+    body: `
+      <div class="muted mb-8">Phù hợp khi cần dựng <b>50–200+ nhân vật</b>. Hệ thống tự lọc trùng tên và lưu an toàn theo lô; không nên nhồi 200 vai trong 1 lượt gọi AI đơn lẻ.</div>
+      <div class="field mb-8">
+        <label>Gán vào tuyến truyện (tùy chọn)</label>
+        <select id="batch-char-plotline">${plOpts}</select>
+      </div>
+      <div class="card mb-12">
+        <div class="card-head"><span class="card-title">Cách 1 · Nhập trực tiếp từ JSON hoặc Khối văn bản (tối đa 500 vai/lần)</span></div>
+        <textarea id="batch-char-raw" rows="6" placeholder='Dán mảng JSON: [{"name":"Trần Hạo","identity":"Thợ đúc","personality":"Cẩn trọng","status":"KL-20: 25t","tags":"Thợ giỏi","mes_example":"...","system_prompt":"..."}]\nHoặc nhiều khối cách nhau bởi ===== theo mẫu Họ tên: ... / Thân phận: ...'></textarea>
+        <div class="row mt-8"><button class="btn small" data-action="batch-chars-json-submit">📥 Nhập ngay danh sách này</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">Cách 2 · AI tự sinh nối tiếp nhiều lô nhỏ (5 vai/lô, tránh trùng tên cũ)</span></div>
+        <div class="grid cols-2 mb-8">
+          <div class="field"><label>Tổng số nhân vật muốn tạo (5–60)</label><input id="batch-ai-total" type="number" min="5" max="60" value="15"></div>
+          <div class="field"><label>Số vai mỗi lô (khuyên dùng 5)</label><input id="batch-ai-chunk" type="number" min="3" max="8" value="5"></div>
+        </div>
+        <div class="field mb-8">
+          <label>Bối cảnh / phân bổ tuyến nhân vật</label>
+          <textarea id="batch-ai-brief" rows="3" placeholder="Ví dụ: Tạo quan lại cấp quận, thương nhân vận tải sông Xích Hà và kỹ sư xưởng đúc ở Kỷ 2 (Ch.100–250), giữ văn phong nghiêm túc, tên Việt tự nhiên"></textarea>
+        </div>
+        <div id="batch-ai-progress" class="muted" style="font-size:12px"></div>
+        <div class="row mt-8"><button class="btn small" data-action="batch-chars-ai-submit">✨ Chạy sinh theo lô tuần tự</button></div>
+      </div>`,
+    footer: `<button class="btn secondary" data-close-modal>Đóng</button>`,
+    large: true,
+    protectedBackdrop: true
+  });
+}
+
+function parseBatchCharacterInput(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return [];
+  if (txt.startsWith('[') || txt.startsWith('{')) {
+    const parsed = JSON.parse(txt);
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    return arr.filter((x) => x && String(x.name || '').trim());
+  }
+  return genSplitItems(txt).map((b) => genParseOne(b, GEN_KEYS.character)).filter((x) => String(x.name || '').trim());
+}
+
+async function runBatchAICharacters(total, chunkSize, brief, plotlineId) {
+  const prog = $('#batch-ai-progress');
+  const rounds = Math.ceil(total / chunkSize);
+  let totalCreated = 0;
+  const knownNames = state.characters.map((c) => c.name);
+  for (let i = 0; i < rounds; i++) {
+    const need = Math.min(chunkSize, total - totalCreated);
+    if (need <= 0) break;
+    if (prog) prog.textContent = `Đang sinh lô ${i + 1}/${rounds} (${need} vai)… Đã lưu ${totalCreated} vai.`;
+    const avoid = knownNames.slice(-80).join(', ');
+    const prompt = `${buildGenSystem('character', true, '')}
+【Ngữ cảnh tác phẩm】${state.work?.title || ''} — ${String(state.work?.description || '').slice(0, 300)}
+【Danh sách tên ĐÃ CÓ (tuyệt đối không trùng tên)】${avoid || '(chưa có)'}
+【Yêu cầu lô ${i + 1}/${rounds}】Hãy bỏ qua bước hỏi và bắt đầu ngay bằng dòng 【成文】. Tạo đúng ${need} nhân vật khác biệt, mỗi nhân vật đủ 9 trường (Họ tên, Thân phận, Ngoại hình, Tính cách, Bối cảnh, Trạng thái hiện tại, Thẻ, Thoại mẫu, Lời nhắc hệ thống), ngăn cách bằng dòng =====.
+Bối cảnh cụ thể: ${brief}`;
+    const data = await runHarnessJob({
+      prompt,
+      timeout: longAiTimeout(),
+      model: policyModel('quality'),
+      reasoning_effort: policyEffortForTier('quality') || undefined,
+      action: 'settings-gen',
+      work_id: state.workId,
+      mode: 'settings'
+    }, `AI đang tạo lô nhân vật ${i + 1}/${rounds}…`);
+    const parsed = parseAIWritingOutput(data.output || '');
+    const rawOut = parsed.finalText || data.output || '';
+    const items = genSplitItems(rawOut).map((b) => genParseOne(b, GEN_KEYS.character)).filter((x) => cleanGenField(x.name));
+    if (!items.length) continue;
+    const cleanItems = items.map((it) => ({
+      name: cleanGenField(it.name),
+      identity: cleanGenField(it.identity),
+      appearance: cleanGenField(it.appearance),
+      personality: cleanGenField(it.personality),
+      background: cleanGenField(it.background),
+      status: cleanGenField(it.status),
+      tags: cleanCsv(it.tags),
+      mes_example: cleanGenField(it.mes_example),
+      system_prompt: cleanGenField(it.system_prompt),
+    }));
+    const res = await api('/characters/batch', {
+      method: 'POST',
+      body: { work_id: state.workId, plotline_id: plotlineId || undefined, items: cleanItems }
+    });
+    totalCreated += Number(res.created) || 0;
+    for (const c of (res.items || [])) knownNames.push(c.name);
+    if (prog) prog.textContent = `Xong lô ${i + 1}/${rounds}: đã lưu tổng ${totalCreated} nhân vật mới.`;
+  }
+  return totalCreated;
 }
 
 // ---------- 创作上下文（历史名 SillyTavern 设置；R06 只改用户面命名，内部 st/renderST 保持不变） ----------
 // R07：编辑规则卡（三档编辑 / 七项能力 / 题材档）。这一块只负责**作者意图**的读写与预览：
 // 规则块本身由宿主装配器产出（/novel/editing 返回目录与选择），打开后真的进入 assembled。
+const EDIT_PRESETS_BY_GENRE = {
+  history: { tier: 'deai', abilities: ['fiction-humanizer', 'narrative-distance', 'scene-logic', 'dialogue-editor', 'character-voice', 'style-density', 'number-lock', 'scene-bridge', 'story-shape'] },
+  mystery: { tier: 'deai', abilities: ['fiction-humanizer', 'narrative-distance', 'scene-logic', 'dialogue-editor', 'character-voice', 'mystery-review', 'chapter-hook', 'number-lock', 'story-shape'] },
+  urban: { tier: 'deai', abilities: ['fiction-humanizer', 'narrative-distance', 'dialogue-editor', 'webnovel-pacing', 'character-voice', 'chapter-hook', 'romance-review', 'style-density'] },
+  romance: { tier: 'deai', abilities: ['fiction-humanizer', 'narrative-distance', 'dialogue-editor', 'webnovel-pacing', 'character-voice', 'romance-review', 'chapter-hook'] },
+  xuanhuan: { tier: 'deai', abilities: ['fiction-humanizer', 'narrative-distance', 'scene-logic', 'dialogue-editor', 'webnovel-pacing', 'character-voice', 'chapter-hook', 'number-lock', 'promise-identity'] },
+  general: { tier: 'deai', abilities: ['fiction-humanizer', 'narrative-distance', 'scene-logic', 'dialogue-editor', 'character-voice', 'style-density', 'number-lock', 'story-shape'] },
+  comedy: { tier: 'light', abilities: ['fiction-humanizer', 'dialogue-editor', 'character-voice', 'style-density'] },
+};
+
+const EDIT_TIER_VI = {
+  light: ['Chỉnh nhẹ', 'Chỉ sửa câu lỗi, lặp từ, giữ nguyên cấu trúc đoạn'],
+  deai: ['Khử văn phong AI', 'Xóa sáo ngữ AI, giữ nguyên sự thật & lượng thông tin'],
+  deep: ['Biên tập sâu', 'Điều chỉnh mạnh bố cục/nhịp đoạn, không tự sửa Canon'],
+};
+const EDIT_GENRE_VI = {
+  general: 'Tổng hợp (Mặc định)',
+  history: 'Lịch sử / Dựng quốc / Kỹ trị',
+  mystery: 'Huyền nghi / Trinh thám',
+  xuanhuan: 'Huyền huyễn / Tu tiên / Kỳ ảo',
+  urban: 'Đô thị / Hiện đại',
+  romance: 'Ngôn tình / Tình cảm',
+  comedy: 'Hài hước',
+};
+
 async function loadEditRules(force = false) {
   if (state.editRules && !force) return state.editRules;
   try {
     const data = await api('/novel/editing');
-    state.editRules = { catalog: data.catalog, selection: data.selection };
+    state.editRules = { catalog: data.catalog, selection: data.selection, block: data.block || null };
   } catch (_) {
-    state.editRules = null; // 旧服务端没有该接口：如实显示"不可用"，不假装有开关
+    state.editRules = null;
   }
   return state.editRules;
 }
@@ -6027,47 +6810,62 @@ async function loadEditRules(force = false) {
 function renderEditRulesCard() {
   const er = state.editRules;
   if (!er) {
-    return `<div class="card mb-12"><div class="card-head"><span class="card-title">编辑规则（三档编辑 / 创作能力 / 题材）</span></div>
-      <div class="muted">当前服务端不提供该接口（可能是重启前的旧进程）：重启 Novel Studio 后可用。</div></div>`;
+    return `<div class="card mb-12"><div class="card-head"><span class="card-title">Quy tắc biên tập</span></div>
+      <div class="muted">Server hiện chưa hỗ trợ API quy tắc biên tập.</div></div>`;
   }
   const sel = er.selection || {};
   const abilities = (er.catalog && er.catalog.abilities) || [];
   const tiers = (er.catalog && er.catalog.tiers) || [];
   const genres = (er.catalog && er.catalog.genres) || [];
   const picked = new Set(sel.abilities || []);
+  const activeGenre = sel.genre || 'general';
+  const scanChId = Number(state.editScanChapterId || state.currentChapterId || state.chapters?.[0]?.id) || 0;
+  const chOpts = state.chapters.map((c) => `<option value="${c.id}" ${Number(c.id) === scanChId ? 'selected' : ''}>${esc(c.title)}</option>`).join('');
   return `
     <div class="card mb-12">
-      <div class="card-head">
-        <span class="card-title">编辑规则（三档编辑 / 创作能力 / 题材）</span>
-        <button class="btn small secondary" data-action="scan-edit-rules" title="按已启用能力对当前章节做确定性检查（不调用模型、不花额度）">🔍 扫描本章</button>
-        <button class="btn small" data-action="save-edit-rules">保存编辑规则</button>
+      <div class="card-head" style="flex-wrap:wrap;gap:6px">
+        <span class="card-title">📐 Quy tắc biên tập (3 cấp · 14 năng lực · Thể loại)</span>
+        ${state.chapters.length ? `<select id="er-scan-chapter" style="max-width:260px">${chOpts}</select>` : ''}
+        <button class="btn small secondary" data-action="scan-edit-rules" title="Quét tiền kiểm xác định theo các năng lực đã bật (0 token)">🔍 Quét thử chương</button>
+        <button class="btn small secondary" data-action="preview-edit-rules" title="Xem khối quy tắc thật sẽ nạp vào AI">📜 Xem khối nạp AI</button>
+        <button class="btn small secondary" data-action="apply-edit-preset" title="Chọn nhanh bộ năng lực khuyến nghị cho thể loại đang chọn">🎯 Bộ gợi ý</button>
+        <button class="btn small" data-action="save-edit-rules">💾 Lưu quy tắc</button>
       </div>
-      <div class="muted" style="font-size:12px">默认关闭；关闭时这些规则**不进入**发给模型的提示词（旧作品行为不变）。打开后规则块进入上下文，并在「运行追踪 / 上下文贡献记录」里留下版本与内容 hash。保护规则（保真底线）是例外：它**始终**会随润色 / 修稿提示词下发——"改错编号、删掉转场句"不属于创作偏好。</div>
-      <label class="row mt-8"><input type="checkbox" id="edit-rules-enabled" ${sel.enabled ? 'checked' : ''}> 启用编辑规则块（会进入写作请求）</label>
+      <div class="muted" style="font-size:12px">Khi bật, khối quy tắc biên tập và Quy tắc bảo toàn sự thật (nhân vật, con số, cầu nối cảnh) sẽ tự động nạp vào các bước viết/phê duyệt. Quy tắc bảo toàn dữ kiện luôn có hiệu lực khi biên tập sửa câu chữ.</div>
+      <label class="row mt-8" style="cursor:pointer"><input type="checkbox" id="edit-rules-enabled" ${sel.enabled ? 'checked' : ''}> <b>Bật khối quy tắc biên tập</b> <span class="muted" style="font-size:12px">(Nạp vào ngữ cảnh AI viết & sửa bài)</span></label>
       <div class="row mt-8" style="flex-wrap:wrap;gap:18px;align-items:flex-start">
         <div>
-          <b style="font-size:13px">编辑档位</b>
-          ${tiers.map((t) => `<label class="row" style="font-weight:400"><input type="radio" name="edit-tier" value="${esc(t.id)}" ${sel.tier === t.id ? 'checked' : ''}> ${esc(t.name)}<span class="muted" style="font-size:12px">（${esc(t.summary)}）</span></label>`).join('')}
+          <b style="font-size:13px">Cấp độ biên tập</b>
+          ${tiers.map((t) => {
+            const [viName, viSum] = EDIT_TIER_VI[t.id] || [t.name, t.summary];
+            return `<label class="row" style="font-weight:400;gap:6px"><input type="radio" name="edit-tier" value="${esc(t.id)}" ${sel.tier === t.id ? 'checked' : ''}> <b>${esc(viName)}</b><span class="muted" style="font-size:12px">(${esc(viSum)})</span></label>`;
+          }).join('')}
         </div>
         <div>
-          <b style="font-size:13px">题材档</b>
-          <div><select id="edit-genre">${genres.map((g) => `<option value="${esc(g.id)}" ${sel.genre === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select></div>
+          <b style="font-size:13px">Thể loại tác phẩm</b>
+          <div><select id="edit-genre">${genres.map((g) => `<option value="${esc(g.id)}" ${activeGenre === g.id ? 'selected' : ''}>${esc(EDIT_GENRE_VI[g.id] || g.name)}</option>`).join('')}</select></div>
         </div>
       </div>
       <div class="mt-8">
-        <b style="font-size:13px">创作能力（默认关闭；只加载任务/题材适用的）</b>
-        <div class="st-character-list">
-          ${abilities.map((a) => `
+        <b style="font-size:13px">Năng lực chuyên biệt (chỉ nạp khi phù hợp Nhiệm vụ & Thể loại)</b>
+        <div class="st-character-list mt-4">
+          ${abilities.map((a) => {
+            const genreMismatch = activeGenre !== 'general' && Array.isArray(a.genre_affinity) && a.genre_affinity.length && !a.genre_affinity.includes(activeGenre);
+            const taskLbl = (a.tasks || []).map((x) => (x === 'write' ? 'Viết' : 'Soát lỗi')).join(' + ');
+            return `
             <div class="st-character-item">
-              <label class="row" style="font-weight:400">
+              <label class="row" style="font-weight:400;gap:6px;flex-wrap:wrap">
                 <input type="checkbox" class="edit-ability" value="${esc(a.id)}" ${picked.has(a.id) ? 'checked' : ''}>
-                <b>${esc(a.name)}</b>
-                <span class="muted" style="font-size:12px">${esc(a.summary)}｜适用：${esc((a.tasks || []).join(' / '))}${a.genre_affinity && a.genre_affinity.length ? `｜题材：${esc(a.genre_affinity.join(' / '))}` : '｜不限题材'}</span>
+                <b>${esc(a.name)}</b> <code style="font-size:11px">${esc(a.id)}</code>
+                <span class="chip">${esc(taskLbl)}</span>
+                ${genreMismatch ? `<span class="chip warn" title="Năng lực này không áp dụng cho thể loại ${esc(activeGenre)}">Lệch thể loại (${esc(activeGenre)})</span>` : ''}
+                <span class="muted" style="font-size:12px">${esc(a.summary)}</span>
               </label>
-            </div>`).join('')}
+            </div>`;
+          }).join('')}
         </div>
       </div>
-      <div class="muted mt-8" style="font-size:12px">规则版本 v${esc((er.catalog && er.catalog.version) || '')}｜当前档位 ${esc(sel.tier || '')}｜题材 ${esc(sel.genre || '')}｜已启用能力 ${(sel.abilities || []).length} 项</div>
+      <div class="muted mt-8" style="font-size:12px">Phiên bản v${esc((er.catalog && er.catalog.version) || '')} · Cấp <b>${esc(sel.tier || '')}</b> · Thể loại <b>${esc(activeGenre)}</b> · Đã chọn <b>${(sel.abilities || []).length}/${abilities.length}</b> năng lực${er.block ? ` · Hash khối <code>${esc(String(er.block.hash || ''))}</code> (${er.block.chars} ký tự)` : ''}</div>
       <div id="edit-rules-scan" class="mt-8">${renderEditScanHtml(state.editScan)}</div>
     </div>`;
 }
@@ -6088,37 +6886,82 @@ function collectEditSelection() {
 async function saveEditRules() {
   const selection = collectEditSelection();
   const data = await api('/novel/editing', { method: 'PUT', body: selection });
-  state.editRules = { catalog: state.editRules ? state.editRules.catalog : null, selection: data.selection };
-  state.aiContext = null; // 规则块变了：下次写作重新装配（不能用旧上下文）
-  toast(`已保存编辑规则（${selection.enabled ? '已启用' : '已关闭'}）`, 'success');
+  state.editRules = { catalog: state.editRules ? state.editRules.catalog : null, selection: data.selection, block: data.block || null };
+  state.aiContext = null;
+  toast(`Đã lưu quy tắc biên tập (${selection.enabled ? 'Đang bật' : 'Đang tắt'})`, 'success');
   await render();
+}
+
+async function applyEditPreset() {
+  const genreEl = $('#edit-genre');
+  const genre = genreEl ? genreEl.value : 'general';
+  const preset = EDIT_PRESETS_BY_GENRE[genre] || EDIT_PRESETS_BY_GENRE.general;
+  const data = await api('/novel/editing', {
+    method: 'PUT',
+    body: { enabled: true, tier: preset.tier, genre, abilities: preset.abilities }
+  });
+  state.editRules = { catalog: state.editRules ? state.editRules.catalog : null, selection: data.selection, block: data.block || null };
+  state.aiContext = null;
+  toast(`Đã áp dụng bộ quy tắc chuẩn cho thể loại «${EDIT_GENRE_VI[genre] || genre}» (${preset.abilities.length} năng lực)`, 'success');
+  await render();
+}
+
+async function previewEditRulesModal() {
+  try {
+    const [wRes, rRes] = await Promise.all([
+      api('/novel/editing/rules?task=write&stage=draft'),
+      api('/novel/editing/rules?task=review&stage=verify_style'),
+    ]);
+    const wb = wRes.block || {};
+    const rb = rRes.block || {};
+    const decs = (wb.decisions || []).map((d) => `<span class="chip ${d.load ? 'ok' : 'warn'}">${esc(d.id)}: ${d.load ? 'Nạp' : esc(d.reason)}</span>`).join(' ');
+    openModal({
+      title: `📜 Khối quy tắc biên tập hiệu lực (v${esc(wb.version || '')})`,
+      large: true,
+      body: `
+        <div class="mb-8">${decs || '<span class="muted">Chưa chọn năng lực nào</span>'}</div>
+        <div class="mb-8"><b>1) Ngữ cảnh lúc VIẾT (draft · hash <code>${esc(wb.hash || '')}</code> · ${wb.chars || 0} ký tự):</b>
+          <pre style="white-space:pre-wrap;font-size:12px;background:var(--bg);padding:10px;border-radius:8px;max-height:240px;overflow:auto">${esc(wb.text || '')}</pre>
+        </div>
+        <div><b>2) Ngữ cảnh lúc SOÁT LỖI (verify_style · hash <code>${esc(rb.hash || '')}</code> · ${rb.chars || 0} ký tự):</b>
+          <pre style="white-space:pre-wrap;font-size:12px;background:var(--bg);padding:10px;border-radius:8px;max-height:240px;overflow:auto">${esc(rb.text || '')}</pre>
+        </div>`,
+      footer: '<button class="btn secondary" data-close-modal>Đóng</button>'
+    });
+  } catch (e) {
+    toast('Không tải được khối quy tắc: ' + e.message, 'error');
+  }
 }
 
 function renderEditScanHtml(data) {
   if (!data) return '';
   const findings = data.findings || [];
-  if (!findings.length) return '<div class="muted">确定性检查没有发现问题。</div>';
-  return `<div class="muted" style="font-size:12px">确定性检查命中 ${findings.length} 条（规则/位置/摘录/建议；语义问题仍走「审稿」的模型链，不在这里下结论）</div>
+  const sc = data.scanned || {};
+  const meta = `${sc.paragraphs || 0} đoạn · ${sc.chars || 0} ký tự · ${(sc.abilities || []).length} năng lực`;
+  if (!findings.length) return `<div class="redline-scan ok">✓ Không phát hiện lỗi quy tắc biên tập nào (${esc(meta)}).</div>`;
+  return `<div class="muted mb-8" style="font-size:12px">Quét xác định phát hiện <b>${findings.length}</b> điểm cần lưu ý (${esc(meta)}):</div>
     <div class="st-character-list">
       ${findings.map((f) => `
         <div class="st-character-item">
-          <div class="row"><span class="chip">${esc(f.severity)}</span><b>${esc(f.message)}</b><span class="muted grow" style="font-size:12px">${f.paragraph === null || f.paragraph === undefined ? '' : `第 ${f.paragraph + 1} 段`}</span></div>
-          <div class="muted" style="font-size:12px">规则 ${esc(f.rule_id)}：${esc(f.excerpt)}</div>
-          <div class="muted" style="font-size:12px">建议：${esc(f.suggestion)}</div>
+          <div class="row" style="gap:6px"><span class="chip ${f.severity === 'high' ? 'danger' : 'warn'}">${esc(f.severity)}</span><b>${esc(f.message)}</b><span class="muted grow" style="font-size:12px">${f.paragraph === null || f.paragraph === undefined ? '' : `Đoạn ${f.paragraph + 1}`}</span></div>
+          <div class="muted" style="font-size:12px">Mã ${esc(f.rule_id)}: ${esc(f.excerpt)}</div>
+          <div class="muted" style="font-size:12px">Gợi ý: ${esc(f.suggestion)}</div>
         </div>`).join('')}
     </div>`;
 }
 
 async function scanEditRules() {
   const box = $('#edit-rules-scan');
-  if (!state.currentChapterId) { if (box) box.innerHTML = '<div class="muted">先在「正文写作」里选一个章节。</div>'; return; }
-  if (box) box.innerHTML = '<div class="muted">扫描中…（确定性检查，不调用模型）</div>';
+  const chId = Number($('#er-scan-chapter')?.value || state.editScanChapterId || state.currentChapterId || state.chapters?.[0]?.id) || 0;
+  if (!chId) { if (box) box.innerHTML = '<div class="muted">Tác phẩm chưa có chương nào để quét.</div>'; return; }
+  state.editScanChapterId = chId;
+  if (box) box.innerHTML = '<div class="muted">Đang quét xác định (0 token)…</div>';
   try {
-    const data = await api('/novel/editing/scan', { method: 'POST', body: { work_id: state.workId, chapter_id: state.currentChapterId } });
+    const data = await api('/novel/editing/scan', { method: 'POST', body: { work_id: state.workId, chapter_id: chId } });
     state.editScan = data;
     if (box) box.innerHTML = renderEditScanHtml(data);
   } catch (e) {
-    if (box) box.innerHTML = `<div class="muted">扫描失败：${esc(e.message)}</div>`;
+    if (box) box.innerHTML = `<div class="muted">Quét thất bại: ${esc(e.message)}</div>`;
   }
 }
 
@@ -6293,33 +7136,57 @@ async function loadStoryState(force = false) {
   try {
     const overview = await api(`/novel/story_state?work_id=${state.workId}`);
     let disclosure = null;
-    if (state.currentChapterId) {
-      disclosure = await api(`/novel/state/disclosure?work_id=${state.workId}&chapter_id=${state.currentChapterId}`);
+    const targetChId = Number(state.storyStateChapterId || state.currentChapterId || state.chapters?.[0]?.id) || 0;
+    if (targetChId) {
+      disclosure = await api(`/novel/state/disclosure?work_id=${state.workId}&chapter_id=${targetChId}`);
     }
-    state.storyState = { overview, disclosure };
+    state.storyState = { overview, disclosure, chapterId: targetChId };
   } catch (_) {
     state.storyState = null; // 旧服务端没有这些接口：如实显示"不可用"
   }
   return state.storyState;
 }
 
+const SCOPE_LABELS_VI = {
+  CANON_KNOWLEDGE: 'Canon',
+  AUTHOR_KNOWLEDGE: 'Sự thật tác giả',
+  CHARACTER_KNOWLEDGE: 'Bí mật riêng',
+  BELIEF: 'Niềm tin',
+  HYPOTHESIS: 'Giả thuyết',
+};
+
+function disclosureItemRowHtml(x) {
+  const scopeLbl = SCOPE_LABELS_VI[x.scope] || x.scope;
+  const chBit = x.evidence && x.evidence.chapter_index !== null && x.evidence.chapter_index !== undefined
+    ? `Ch.${x.evidence.chapter_index + 1} (${x.evidence.written ? 'đã viết' : 'chưa viết'})`
+    : (x.effective_from > 0 ? `mở từ Ch.${x.effective_from + 1}` : 'chưa gắn chương');
+  const holder = x.holder_id ? state.characters.find((c) => Number(c.id) === Number(x.holder_id)) : null;
+  return `<div class="st-character-item row" style="gap:6px;flex-wrap:wrap;align-items:center">
+    <span class="chip">${esc(scopeLbl)}</span>
+    <span class="grow">${esc(x.label)}${holder ? ` <span class="muted">(${esc(holder.name)})</span>` : ''}</span>
+    <span class="muted" style="font-size:11.5px">${esc(x.tier)} · ${esc(chBit)}</span>
+    ${x.id ? `<button class="btn small secondary" data-action="ss-fact-del" data-id="${x.id}" title="Xóa sự thật này">🗑</button>` : ''}
+  </div>`;
+}
+
 function disclosureListHtml(title, items, note) {
-  return `<div style="min-width:260px;flex:1">
-    <b style="font-size:13px">${esc(title)}</b><span class="muted" style="font-size:12px">（${items.length}）</span>
-    <div class="muted" style="font-size:12px">${esc(note || '')}</div>
+  const headItems = items.slice(0, 10);
+  const restItems = items.slice(10);
+  return `<div class="card" style="min-width:260px;flex:1;padding:10px">
+    <b style="font-size:13px">${esc(title)}</b> <span class="chip">${items.length}</span>
+    <div class="muted mb-8" style="font-size:12px">${esc(note || '')}</div>
     <div class="st-character-list">
-      ${items.length ? items.slice(0, 12).map((x) => `<div class="st-character-item">
-        <span class="chip">${esc(x.scope)}</span>${esc(x.label)}
-        <span class="muted" style="font-size:12px">｜${esc(x.tier)}${x.evidence && x.evidence.chapter_index !== null && x.evidence.chapter_index !== undefined ? `｜第 ${x.evidence.chapter_index + 1} 章${x.evidence.written ? '（已写）' : '（未写）'}` : ''}</span>
-      </div>`).join('') : '<div class="muted">（无）</div>'}
+      ${headItems.length ? headItems.map(disclosureItemRowHtml).join('') : '<div class="muted">(Trống)</div>'}
+      ${restItems.length ? `<details class="mt-4"><summary class="muted" style="cursor:pointer;font-size:12px">Xem thêm ${restItems.length} mục…</summary>${restItems.map(disclosureItemRowHtml).join('')}</details>` : ''}
     </div>
   </div>`;
 }
 
 function storyStateCharUi() {
   if (!state.storyStateUi || typeof state.storyStateUi !== 'object') {
-    state.storyStateUi = { q: '', filter: 'all', limit: 80 };
+    state.storyStateUi = { q: '', filter: 'all', limit: 80, hideFuture: true };
   }
+  if (typeof state.storyStateUi.hideFuture !== 'boolean') state.storyStateUi.hideFuture = true;
   return state.storyStateUi;
 }
 
@@ -6329,42 +7196,51 @@ function storyStateCharFlags(c) {
   return 'clean';
 }
 
-/** 故事状态页的角色搜索/筛选（方案 §5.2）：固定表头、紧凑行、默认不展开长卡片。 */
+/** Bộ lọc ký ức nhân vật theo thời điểm chương */
 function storyStateCharControlsHtml(chars) {
   const ui = storyStateCharUi();
-  const count = (f) => chars.filter((c) => f === 'all' || storyStateCharFlags(c) === f).length;
+  const activeChars = ui.hideFuture ? chars.filter((c) => !c.is_future) : chars;
+  const futureCount = chars.filter((c) => c.is_future).length;
+  const count = (f) => activeChars.filter((c) => f === 'all' || storyStateCharFlags(c) === f).length;
   const btn = (f, label) => `<button class="rw-filter st-char-filter ${ui.filter === f ? 'active' : ''}" data-action="st-char-filter" data-filter="${f}">${label} ${count(f)}</button>`;
-  return `<div class="row st-char-controls" style="gap:6px;align-items:center;margin:8px 0">
-    <input id="st-char-search" type="search" class="input" style="max-width:280px" placeholder="搜索角色 / 别名 / 已知条目" value="${esc(ui.q)}">
-    ${btn('all', '全部')}${btn('defective', '有缺陷知识')}${btn('pending', '待补事实')}${btn('clean', '无异常')}
-    <span id="st-char-count" class="muted" style="font-size:12px">显示 ${Math.min(ui.limit, chars.length)}/${chars.length}</span>
-    ${chars.length > ui.limit ? '<button class="btn small secondary" data-action="st-char-more" title="每次多显示 80 个角色（不改变数据）">再显示 80</button>' : ''}
+  return `<div class="row st-char-controls" style="gap:6px;align-items:center;margin:8px 0;flex-wrap:wrap">
+    <input id="st-char-search" type="search" class="input" style="max-width:240px" placeholder="Tìm nhân vật / bí danh / điều đã biết..." value="${esc(ui.q)}">
+    ${btn('all', 'Tất cả')}${btn('defective', 'Nghi ngờ / Hiểu nhầm')}${btn('pending', 'Chưa rõ sự thật')}${btn('clean', 'Rõ ràng')}
+    ${futureCount ? `<label class="row" style="gap:4px;font-size:12px;cursor:pointer"><input type="checkbox" id="ss-hide-future" ${ui.hideFuture ? 'checked' : ''}> Ẩn ${futureCount} vai tương lai</label>` : ''}
+    <span id="st-char-count" class="muted" style="font-size:12px">Hiển thị ${Math.min(ui.limit, activeChars.length)}/${activeChars.length}</span>
+    ${activeChars.length > ui.limit ? '<button class="btn small secondary" data-action="st-char-more" title="Hiển thị thêm 80 nhân vật">＋80</button>' : ''}
   </div>`;
 }
 
 function storyStateCharRowsHtml(chars) {
-  if (!chars.length) return '<div class="muted">该作品还没有角色。</div>';
+  if (!chars.length) return '<div class="muted">Chưa có nhân vật nào trong tác phẩm.</div>';
   return chars.map((c, i) => {
     const flags = storyStateCharFlags(c);
     const hay = [c.name, ...(Array.isArray(c.aliases) ? c.aliases : []), ...(c.known || []).slice(0, 40).map((k) => k && (k.label || k.fact_key))].join(' ').toLowerCase();
-    return `<details class="st-character-item st-character-compact" data-st-char data-st-flags="${flags}" data-st-search="${esc(hay)}" data-st-index="${i}" ${i >= storyStateCharUi().limit ? 'hidden' : ''}>
-      <summary class="row"><b>${esc(c.name)}</b><span class="muted" style="font-size:12px">可行动 ${c.actionable_ids.length} 条｜已知 ${c.known.length}｜显式不知道 ${c.unknown.length}｜怀疑 ${c.suspected.length}｜误信 ${c.false_beliefs.length}｜未定义 ${c.undetermined.count}</span>${flags === 'defective' ? '<span class="chip">有缺陷知识</span>' : ''}</summary>
-      ${c.known.length ? `<div class="muted" style="font-size:12px">已知：${c.known.slice(0, 6).map((k) => esc(k.label || k.fact_key)).join('；')}</div>` : ''}
-      ${c.undetermined.count ? `<div class="muted" style="font-size:12px">未定义（不得当成已知）：${c.undetermined.sample.slice(0, 4).map((x) => esc(x)).join('；')}</div>` : ''}
+    return `<details class="st-character-item st-character-compact" data-st-char data-st-flags="${flags}" data-st-future="${c.is_future ? '1' : '0'}" data-st-search="${esc(hay)}" data-st-index="${i}" ${i >= storyStateCharUi().limit ? 'hidden' : ''}>
+      <summary class="row" style="gap:6px"><b>${esc(c.name)}</b>${c.is_future ? '<span class="chip">Tương lai</span>' : ''}<span class="muted grow" style="font-size:12px">Hành động được ${c.actionable_ids.length} · Biết ${c.known.length} · Chưa biết ${c.unknown.length} · Nghi ngờ ${c.suspected.length} · Hiểu nhầm ${c.false_beliefs.length} · Chưa định ${c.undetermined.count}</span>${flags === 'defective' ? '<span class="chip warn">Có độ lệch tri thức</span>' : ''}</summary>
+      ${c.known.length ? `<div class="muted mt-4" style="font-size:12px">Đã biết: ${c.known.slice(0, 8).map((k) => esc(k.label || k.fact_key)).join(' · ')}</div>` : ''}
+      ${c.unknown.length ? `<div class="muted mt-4" style="font-size:12px">Bị giấu / Chưa biết: ${c.unknown.slice(0, 6).map((k) => esc(k.note || k.fact_key)).join(' · ')}</div>` : ''}
+      ${c.suspected.length ? `<div class="muted mt-4" style="font-size:12px">Nghi ngờ: ${c.suspected.slice(0, 6).map((k) => esc(k.note || k.fact_key)).join(' · ')}</div>` : ''}
+      ${c.undetermined.count ? `<div class="muted mt-4" style="font-size:12px">Chưa khai báo (không được tự coi là biết): ${c.undetermined.sample.slice(0, 4).map((x) => esc(x)).join(' · ')}</div>` : ''}
+      <div class="mt-4"><button class="btn small secondary" data-action="ss-jump-char" data-id="${Number(c.character_id)}">👤 Mở & sửa ký ức riêng</button></div>
     </details>`;
   }).join('');
 }
 
-/** 纯 DOM 过滤：不重绘（保住搜索焦点），只切 hidden；匹配为空时说明原因而不是显示"暂无数据即成功"。 */
 function applyStoryStateFilter() {
   const ui = storyStateCharUi();
   const q = String(ui.q || '').trim().toLowerCase();
   const all = Array.from(document.querySelectorAll('[data-st-char]'));
   let shown = 0;
+  let eligible = 0;
   all.forEach((el) => {
+    const isFuture = el.dataset.stFuture === '1';
+    if (ui.hideFuture && isFuture) { el.hidden = true; return; }
+    eligible += 1;
     const okFilter = ui.filter === 'all' || el.dataset.stFlags === ui.filter;
     const okQuery = !q || String(el.dataset.stSearch || '').includes(q);
-    const within = Number(el.dataset.stIndex) < ui.limit;
+    const within = eligible <= ui.limit;
     const visible = okFilter && okQuery && within;
     el.hidden = !visible;
     if (visible) shown += 1;
@@ -6372,7 +7248,7 @@ function applyStoryStateFilter() {
   const empty = document.getElementById('st-char-empty');
   if (empty) empty.hidden = shown > 0 || !all.length;
   const count = document.getElementById('st-char-count');
-  if (count) count.textContent = `显示 ${shown}/${all.length}${all.length > ui.limit ? '（可用「再显示」扩展）' : ''}`;
+  if (count) count.textContent = `Hiển thị ${shown}/${eligible}${eligible > ui.limit ? ' (bấm +80 để xem thêm)' : ''}`;
 }
 
 async function setStoryStateCharFilter(filter) {
@@ -6384,40 +7260,67 @@ async function setStoryStateCharFilter(filter) {
   applyStoryStateFilter();
 }
 
-
 function renderStoryStateCard() {
   const s = state.storyState;
   if (!s) {
-    return `<div class="card mb-12"><div class="card-head"><span class="card-title">故事状态与读者披露</span></div>
-      <div class="muted">当前服务端不提供该接口（可能是重启前的旧进程）：重启 Novel Studio 后可用。</div></div>`;
+    return `<div class="card mb-12"><div class="card-head"><span class="card-title">Trạng thái truyện & Tiết lộ độc giả</span></div>
+      <div class="muted">Server chưa cung cấp API trạng thái truyện.</div></div>`;
   }
   const o = s.overview || {};
   const d = s.disclosure;
   const chars = (d && d.characters) || [];
+  const activeChId = Number(s.chapterId || state.storyStateChapterId || state.currentChapterId || state.chapters?.[0]?.id) || 0;
+  const chOptions = state.chapters.map((c) => `<option value="${c.id}" ${Number(c.id) === activeChId ? 'selected' : ''}>${esc(c.title)}</option>`).join('');
+  const charOptions = ['<option value="">(Không gán vai giữ bí mật)</option>', ...state.characters.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`)].join('');
   return `
     <div class="card mb-12">
-      <div class="card-head">
-        <span class="card-title">故事状态与读者披露${helpDot('disclosure')}</span>
-        <button class="btn small secondary" data-action="refresh-disclosure" title="按当前章重算（只读，不改任何状态）">🔄 按当前章重算</button>
-        <button class="btn small ${o.enabled ? 'secondary' : ''}" data-action="toggle-story-state">${o.enabled ? '关闭故事状态' : '开启故事状态'}</button>
+      <div class="card-head" style="flex-wrap:wrap;gap:6px">
+        <span class="card-title">🧭 Trạng thái truyện & Tiết lộ thông tin${helpDot('disclosure')}</span>
+        ${state.chapters.length ? `<select id="ss-chapter-select" style="max-width:300px" title="Chọn mốc chương để soi xem độc giả & nhân vật biết gì">${chOptions}</select>` : ''}
+        <button class="btn small secondary" data-action="refresh-disclosure" title="Tính lại theo mốc chương đang chọn">🔄 Tính lại</button>
+        <button class="btn small ${o.enabled ? 'secondary' : ''}" data-action="toggle-story-state">${o.enabled ? 'Đang bật (Tắt)' : 'Bật động cơ'}</button>
       </div>
-      <div class="muted" style="font-size:12px">机制${o.enabled ? '已开启' : '未开启'}｜正典事实 ${esc(String(o.facts ?? 0))}｜时间线 ${esc(String(o.timeline ?? 0))}｜角色知识 ${esc(String(o.knowledge ?? 0))}｜待确认提案 ${esc(String(o.proposals_pending ?? 0))}｜状态哈希 ${esc(String(o.state_hash || '').slice(0, 12))}</div>
-      ${d ? `
-        <div class="muted mt-8" style="font-size:12px">时点：第 ${(d.cursor?.chapter_index ?? 0) + 1} 章｜视图指纹 ${esc(String(d.fingerprint || ''))}｜每次请求重算（不缓存，重排/回滚/改写后必然变）</div>
-        <div class="muted" style="font-size:12px">口径：${esc(d.rules.effective_window)}${esc(d.rules.undetermined)}</div>
-        <div class="row mt-8" style="align-items:flex-start;gap:16px;flex-wrap:wrap">
-          ${disclosureListHtml('作者真相（读者未披露）', d.author.truth, '作者知道 ≠ 读者知道：只用于审稿与伏笔一致性。')}
-          ${disclosureListHtml('读者已披露', d.reader.disclosed, '以已写章节 + 生效时点（effective_from/to）为证据。')}
-          ${disclosureListHtml('尚未披露 / 未到时点 / 角色私有', [...d.reader.not_yet, ...d.reader.future, ...d.reader.private_not_disclosed], '这些都不算读者已知。')}
+      <div class="muted" style="font-size:12px">Trạng thái: <b>${o.enabled ? 'Đang bật' : 'Đang tắt'}</b> · Sự thật Canon: <b>${esc(String(o.facts ?? 0))}</b> · Mốc thời gian: <b>${esc(String(o.timeline ?? 0))}</b> · Tri thức nhân vật: <b>${esc(String(o.knowledge ?? 0))}</b> · Đề xuất chờ duyệt: <b>${esc(String(o.proposals_pending ?? 0))}</b> · Hash <code>${esc(String(o.state_hash || '').slice(0, 12))}</code></div>
+      <details class="card mt-8" style="background:var(--bg)">
+        <summary style="cursor:pointer;font-weight:600;font-size:13px">＋ Ghi Sự thật cốt truyện / Bí mật tác giả / Bí mật riêng nhân vật</summary>
+        <div class="form-grid mt-8">
+          <div class="field"><label>Chủ thể (subject)</label><input id="ssf-subject" placeholder="VD: Vân Dao / Thanh Khê Ấp"></div>
+          <div class="field"><label>Thuộc tính (predicate)</label><input id="ssf-predicate" placeholder="VD: danh_tinh_chuyen_the"></div>
+          <div class="field full"><label>Nội dung sự thật / bí mật (value)</label><textarea id="ssf-value" rows="2" placeholder="Mô tả chính xác sự thật hoặc giới hạn tiết lộ..."></textarea></div>
+          <div class="field"><label>Phạm vi tiết lộ (scope)</label>
+            <select id="ssf-scope">
+              <option value="CANON_KNOWLEDGE">Canon chung (Độc giả biết khi viết tới)</option>
+              <option value="AUTHOR_KNOWLEDGE">Sự thật tác giả (Độc giả CHƯA biết)</option>
+              <option value="CHARACTER_KNOWLEDGE">Bí mật riêng của 1 nhân vật</option>
+            </select>
+          </div>
+          <div class="field"><label>Vai giữ bí mật (nếu chọn Bí mật riêng)</label><select id="ssf-holder">${charOptions}</select></div>
+          <div class="field"><label>Trạng thái</label>
+            <select id="ssf-status">
+              <option value="established">Đã xác lập (established)</option>
+              <option value="planned">Dự kiến sau (planned)</option>
+            </select>
+          </div>
+          <div class="field"><label>Hiệu lực từ Chương # (1-based)</label><input id="ssf-eff" type="number" min="1" value="${d ? (d.cursor?.chapter_index ?? 0) + 1 : 1}"></div>
         </div>
-        <div class="mt-8">
-          <b style="font-size:13px">各角色掌握</b>
-          <div class="muted" style="font-size:12px">写某个角色的行动理由时只能用「已知」里的条目；「未定义」既不算知道也不算不知道。POV 护栏：作者真相与读者披露都不构成角色可行动知识。</div>
+        <div class="row mt-8"><div class="grow"></div><button class="btn small" data-action="ss-fact-add">💾 Lưu vào Trạng thái truyện</button></div>
+      </details>
+      ${d ? `
+        <div class="muted mt-8" style="font-size:12px">Mốc đang soi: <b>Chương ${(d.cursor?.chapter_index ?? 0) + 1}</b> · Dấu vân tay tiết lộ: <code>${esc(String(d.fingerprint || ''))}</code> (tính động không cache)</div>
+        <div class="row mt-8" style="align-items:stretch;gap:12px;flex-wrap:wrap">
+          ${disclosureListHtml('🔐 Sự thật tác giả & Kế hoạch', [...(d.author.truth || []), ...(d.author.plan || [])], 'Tác giả biết trước để giữ mạch logic, độc giả & nhân vật chưa biết.')}
+          ${disclosureListHtml('📖 Độc giả đã biết', d.reader.disclosed || [], 'Mục Canon đã mở hiệu lực tới chương này và gắn vào chương đã có chữ.')}
+          ${disclosureListHtml('⏳ Chưa tiết lộ / Chưa tới chương', [...(d.reader.not_yet || []), ...(d.reader.future || [])], 'Các sự kiện tương lai hoặc chương chưa viết xong.')}
+          ${disclosureListHtml('🤫 Bí mật riêng nhân vật', d.reader.private_not_disclosed || [], 'Độc giả chưa thấy công khai; chỉ vai giữ bí mật mới được hành động theo.')}
+        </div>
+        <div class="mt-12">
+          <b style="font-size:13px">Tri thức & Góc nhìn từng nhân vật (POV Guard)</b>
+          <div class="muted" style="font-size:12px">Khi viết POV của một nhân vật, AI chỉ được phép dùng mục «Đã biết» của vai đó; tuyệt đối không lấy nhầm Sự thật tác giả hay Bí mật của vai khác.</div>
           ${storyStateCharControlsHtml(chars)}
           <div id="st-char-list">${storyStateCharRowsHtml(chars)}</div>
-          <div id="st-char-empty" class="muted" hidden>没有匹配的角色。清空搜索或切换筛选后可继续查看。</div>
+          <div id="st-char-empty" class="muted" hidden>Không tìm thấy nhân vật phù hợp bộ lọc.</div>
         </div>
-      ` : '<div class="muted mt-8">先在「正文写作」里选一个章节，才能按"当前章"判断读者已披露与角色掌握。</div>'}
+      ` : '<div class="muted mt-8">Chưa có chương nào để tính toán mốc tiết lộ.</div>'}
     </div>`;
 }
 
@@ -7314,18 +8217,23 @@ function openSTCharacterModal(character = null) {
 }
 
 function openWorldEntryModal(entry = null) {
+  const bm = worldBudgetMeta(entry?.content || '');
   openModal({
-    title: entry ? `编辑世界观词条 · ${entry.title}` : '新建世界观词条',
+    title: entry ? `Sửa mục thế giới quan · ${entry.title}` : 'Tạo mục thế giới quan mới',
     body: `
+      <div class="ai-budget-bar ${bm.cls} mb-12" data-budget-for="world-modal">
+        <span>${bm.text}</span>
+      </div>
       <div class="form-grid">
-        <div class="field full"><label>词条名</label><input name="title" value="${esc(entry?.title || '')}" placeholder="例如：灵气复苏"></div>
-        <div class="field full"><label>内容</label><textarea name="content" rows="6">${esc(entry?.content || '')}</textarea></div>
-        <div class="field full"><label>触发关键词（逗号分隔）</label><input name="keywords" value="${esc(entry?.keywords || '')}" placeholder="灵气, 复苏, 灵根"></div>
-        <div class="field"><label>固定词条</label><label class="row"><input type="checkbox" name="is_pinned" ${Number(entry?.is_pinned) ? 'checked' : ''}> 始终带入 AI 上下文</label></div>
-        <div class="field"><label>排序</label><input name="position" type="number" value="${entry?.position ?? state.worldEntries.length}"></div>
+        <div class="field full"><label>Tên mục</label><input name="title" value="${esc(entry?.title || '')}" placeholder="Ví dụ: Quy tắc linh khí / Địa danh Nam Uyên"></div>
+        <div class="field full"><label>Nội dung nạp cho AI</label><textarea id="world-modal-content" name="content" rows="7" placeholder="Ghi ngắn gọn các luật lệ, khái niệm cốt lõi...">${esc(entry?.content || '')}</textarea></div>
+        <div class="field full"><label>Từ khóa kích hoạt (cách nhau dấu phẩy)</label><input name="keywords" value="${esc(entry?.keywords || '')}" placeholder="Nam Uyên, thủy hệ, kinh thành"></div>
+        <div class="field"><label>Độ ưu tiên nạp AI (0–100)</label><input name="priority" type="number" min="0" max="100" value="${entry?.priority ?? 60}"></div>
+        <div class="field"><label>Thứ tự sắp xếp</label><input name="position" type="number" value="${entry?.position ?? state.worldEntries.length}"></div>
+        <div class="field full"><label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" name="is_pinned" ${Number(entry?.is_pinned) ? 'checked' : ''}> 📌 Luôn nạp cố định vào ngữ cảnh AI</label></div>
         <input type="hidden" name="work_id" value="${state.workId}">
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-world-entry" data-id="${entry?.id || ''}">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-world-entry" data-id="${entry?.id || ''}">Lưu lại</button>`
   });
 }
 
@@ -7491,70 +8399,153 @@ async function rebuildCancel() {
     await rebuildRenderSafely();
   } catch (e) { toast(`取消失败：${e.message}`, 'error'); }
 }
+async function loadStContextDiagnostics() {
+  const box = $('#st-diag-body');
+  if (!box || !state.workId) return;
+  const ch = state.chapters.find((c) => c.id === state.currentChapterId) || state.chapters[0] || null;
+  try {
+    const [ctx, sem] = await Promise.all([
+      api(`/novel/context?work_id=${state.workId}${ch ? `&chapter_id=${ch.id}` : ''}&mode=full`),
+      api('/novel/semantic').catch(() => ({})),
+    ]);
+    state.lastStCtx = ctx;
+    const curBox = $('#st-diag-body');
+    if (!curBox) return;
+    const st = ctx.context_stats || {};
+    const integ = ctx.context_integrity || {};
+    const manifest = Array.isArray(ctx.context_manifest) ? ctx.context_manifest : [];
+    const pct = st.budget ? Math.min(100, Math.round(((st.length || 0) / st.budget) * 100)) : 0;
+    const semOk = sem.healthy === true;
+    curBox.innerHTML = `
+      <div class="row mb-8" style="gap:8px;flex-wrap:wrap;align-items:center">
+        <span class="chip ${integ.status === 'PASS' ? 'ok' : 'warn'}">Toàn vẹn: ${esc(integ.status || 'OK')}</span>
+        <span class="chip">${st.length || 0} / ${st.budget || 26000} ký tự (${pct}%)</span>
+        <span class="chip">~${st.estimatedTokens || 0} tokens</span>
+        <span class="chip ${(st.truncatedLayers || 0) > 0 ? 'warn' : 'ok'}">${st.truncatedLayers || 0} tầng bị cắt · Rút gọn ${st.shrinkSteps || 0} bước</span>
+        <span class="chip ${semOk ? 'ok' : ''}">Kho nhớ OV: ${semOk ? 'Đang chạy' : (sem.enabled ? 'Bật (Chưa kết nối OV)' : 'Đang tắt')}</span>
+        <label class="row" style="gap:4px;font-size:12px"><input type="checkbox" data-action="semantic-toggle" ${sem.setting_enabled === false ? '' : 'checked'}> Bật ngữ nghĩa OV</label>
+        <label class="row" style="gap:4px;font-size:12px"><input type="checkbox" data-action="semantic-dedup-toggle" ${sem.dedup_recall ? 'checked' : ''}> Khử lặp</label>
+      </div>
+      <div class="proposal-box" style="max-height:240px;overflow:auto">
+        ${manifest.map((l) => {
+          const cap = Number.isFinite(Number(l.declaredCap)) ? Number(l.declaredCap) : l.bodyLength;
+          return `<div class="row tree-item" style="gap:6px;font-size:12px">
+            <code style="min-width:98px">${esc(l.id)}</code>
+            <span class="chip">${esc(l.kind)}</span>
+            <span class="grow">${esc(l.outcomeReason || '')}</span>
+            <span class="muted">${l.emitted}${cap ? ` / ${cap}` : ''}${l.dropped > 0 ? ` <b style="color:var(--warn)">(-${l.dropped})</b>` : ''}</span>
+          </div>`;
+        }).join('')}
+      </div>
+      <div id="retrieval-indexes" class="mt-8"></div>`;
+    void loadRetrievalIndexes();
+  } catch (e) {
+    const curBox = $('#st-diag-body');
+    if (curBox) curBox.innerHTML = `<div class="muted">Không tải được chẩn đoán ngữ cảnh: ${esc(e.message)}</div>`;
+  }
+}
+
+async function openFullContextModal() {
+  const ch = state.chapters.find((c) => c.id === state.currentChapterId) || state.chapters[0] || null;
+  try {
+    const ctx = state.lastStCtx || await api(`/novel/context?work_id=${state.workId}${ch ? `&chapter_id=${ch.id}` : ''}&mode=full`);
+    openModal({
+      title: `📜 Prompt ngữ cảnh lắp ghép thực tế (${(ctx.assembled || '').length} ký tự)`,
+      large: true,
+      body: `<pre style="white-space:pre-wrap;font-size:12px;background:var(--bg);padding:10px;border-radius:8px;max-height:520px;overflow:auto">${esc(ctx.assembled || '(Trống)')}</pre>`,
+      footer: '<button class="btn secondary" data-close-modal>Đóng</button>'
+    });
+  } catch (e) {
+    toast('Không tải được prompt ngữ cảnh: ' + e.message, 'error');
+  }
+}
+
 async function renderST(content) {
-  const currentChapter = state.chapters.find((c) => c.id === state.currentChapterId) || null;
+  const currentChapter = state.chapters.find((c) => c.id === state.currentChapterId) || state.chapters[0] || null;
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">🧩 创作上下文 ${helpDot('creation_context')}</h1>
-        <div class="page-sub">管理角色卡、世界观词条和作者注（本页只加载这三类素材；长期记忆在“小说设定 → 长期记忆”）</div>
+        <h1 class="page-title">🧩 Ngữ cảnh viết ${helpDot('creation_context')}</h1>
+        <div class="page-sub">Quản lý ghi chú tác giả, theo dõi ngân sách từng tầng ngữ cảnh, chỉ mục truy xuất, hồ sơ nhân vật & thế giới quan</div>
       </div>
     </div>
-    <div class="card mb-12">
-      <div class="card-head"><span class="card-title">作品作者注 ${helpDot('work_note')}</span><button class="btn small secondary" data-action="ai-gen-work-note" title="AI 起草作品作者注">✨ AI 起草</button><button class="btn small" data-action="save-st-work-note">保存作品作者注</button></div>
-      <textarea id="st-work-author-note" rows="3" placeholder="整部作品通用的 AI 提示，支持 {title} {work} {characters} {summary}">${esc(state.work?.author_note || '')}</textarea>
+    <div class="card mb-12" style="border-left:3px solid var(--primary)">
+      <div class="card-head" style="flex-wrap:wrap;gap:6px">
+        <span class="card-title">📊 Chẩn đoán Ngân sách & Chỉ mục Ngữ cảnh AI${currentChapter ? ` (${esc(currentChapter.title)})` : ''}</span>
+        <div class="row" style="gap:6px">
+          <button class="btn small secondary" data-action="st-diag-refresh">🔄 Tính lại ngữ cảnh</button>
+          <button class="btn small secondary" data-action="open-full-context">📜 Xem toàn bộ Prompt</button>
+        </div>
+      </div>
+      <div id="st-diag-body" class="muted" style="font-size:12px">Đang phân tích các tầng ngữ cảnh và chỉ mục…</div>
     </div>
     <div class="card mb-12">
-      <div class="card-head"><span class="card-title">章节作者注 ${helpDot('chapter_note')}</span></div>
+      <div class="card-head"><span class="card-title">Ghi chú tác giả toàn truyện ${helpDot('work_note')}</span><button class="btn small secondary" data-action="ai-gen-work-note" title="AI gợi ý ghi chú toàn truyện">✨ AI gợi ý</button><button class="btn small" data-action="save-st-work-note">💾 Lưu ghi chú truyện</button></div>
+      <textarea id="st-work-author-note" rows="3" placeholder="Chỉ dẫn AI xuyên suốt toàn tác phẩm (SSOT, khóa cốt lõi...)">${esc(state.work?.author_note || '')}</textarea>
+    </div>
+    <div class="card mb-12">
+      <div class="card-head"><span class="card-title">Ghi chú tác giả theo chương ${helpDot('chapter_note')}</span></div>
       ${state.chapters.length ? `
         <select id="st-chapter-select" class="mb-8">
           ${state.chapters.map((ch) => `<option value="${ch.id}" ${currentChapter?.id === ch.id ? 'selected' : ''}>${esc(ch.title)}</option>`).join('')}
         </select>
-        <textarea id="st-chapter-author-note" rows="3" placeholder="当前章节额外的 AI 提示">${esc(currentChapter?.author_note || '')}</textarea>
+        <textarea id="st-chapter-author-note" rows="3" placeholder="Chỉ dẫn bổ sung cho riêng chương này...">${esc(currentChapter?.author_note || '')}</textarea>
         <div class="row mt-8">
-          <span class="muted">章节级作者注会追加在作品作者注之后</span>
+          <span class="muted" style="font-size:12px">Ghi chú chương được nạp ngay vào tầng Scene của chương đang chọn</span>
           <div class="grow"></div>
-          <button class="btn small secondary" data-action="ai-gen-chapter-note" title="AI 起草当前章节作者注">✨ AI 起草</button>
-          <button class="btn small" data-action="save-st-chapter-note" data-id="${currentChapter?.id || ''}">保存章节作者注</button>
+          <button class="btn small secondary" data-action="ai-gen-chapter-note" title="AI gợi ý ghi chú chương">✨ AI gợi ý</button>
+          <button class="btn small" data-action="save-st-chapter-note" data-id="${currentChapter?.id || ''}">💾 Lưu ghi chú chương</button>
         </div>
-      ` : '<div class="muted">当前作品还没有章节</div>'}
+      ` : '<div class="muted">Tác phẩm chưa có chương nào</div>'}
     </div>
     <div class="card mb-12">
-      <div class="card-head"><span class="card-title">角色卡</span><button class="btn small" data-action="new-st-character">＋ 新建角色卡</button></div>
-      <div class="muted" style="font-size:12px;margin-bottom:6px">角色卡 / 世界观词条 / 作者注都是喂给 AI 的素材（不影响正文与作品数据）</div>
-      <div class="st-character-list">
+      <div class="card-head" style="flex-wrap:wrap;gap:6px">
+        <span class="card-title">Hồ sơ nhân vật & Khối AI (${state.characters.length})</span>
+        <input id="st-char-filter-ctx" placeholder="Lọc nhanh nhân vật..." style="max-width:220px">
+        <button class="btn small secondary" data-action="open-settings-tab" data-tab="characters">Quản lý đầy đủ tại Thiết lập thế giới →</button>
+        <button class="btn small" data-action="new-st-character">＋ Tạo nhanh</button>
+      </div>
+      <div class="muted" style="font-size:12px;margin-bottom:6px">Mỗi nhân vật dùng chung một hồ sơ thống nhất giữa «Thiết lập thế giới → Nhân vật» và «Ngữ cảnh viết». Chỉnh sửa tại bất kỳ đâu đều đồng bộ ngay lập tức.</div>
+      <div class="st-character-list" style="max-height:360px;overflow:auto">
         ${state.characters.length ? state.characters.map((c) => `
-          <div class="st-character-item">
+          <div class="st-character-item" data-st-c-item="${esc((c.name + ' ' + (c.identity || '') + ' ' + (c.tags || '')).toLowerCase())}">
             <div class="row">
               <b>${esc(c.name)}</b>
-              ${c.tags ? c.tags.split(',').map((t) => t.trim()).filter(Boolean).map((t) => `<span class="chip">${esc(t)}</span>`).join('') : ''}
+              ${c.tags ? c.tags.split(/[,，]/).map((t) => t.trim()).filter(Boolean).slice(0, 4).map((t) => `<span class="chip">${esc(t)}</span>`).join('') : ''}
               <span class="muted grow" style="font-size:12px">${esc(c.identity || '')}</span>
-              <button class="btn small secondary" data-action="edit-st-character" data-id="${c.id}">编辑</button>
+              <button class="btn small secondary" data-action="edit-st-character" data-id="${c.id}">Sửa nhanh</button>
             </div>
-            ${c.mes_example ? `<div class="muted" style="font-size:12px;padding-top:4px">对话示例：${esc(c.mes_example.slice(0, 80))}</div>` : ''}
-            ${c.system_prompt ? `<div class="muted" style="font-size:12px">系统提示：${esc(c.system_prompt.slice(0, 80))}</div>` : ''}
+            ${c.mes_example ? `<div class="muted" style="font-size:12px;padding-top:4px">Câu thoại mẫu: ${esc(c.mes_example.slice(0, 80))}</div>` : ''}
+            ${c.system_prompt ? `<div class="muted" style="font-size:12px">Lời nhắc hệ thống: ${esc(c.system_prompt.slice(0, 80))}</div>` : ''}
           </div>
-        `).join('') : '<div class="muted">暂无角色</div>'}
+        `).join('') : '<div class="muted">Chưa có nhân vật nào</div>'}
       </div>
     </div>
     <div class="card">
-      <div class="card-head"><span class="card-title">世界观词条</span><button class="btn small" data-action="new-world-entry">＋ 新建词条</button></div>
-      <div class="muted mb-8" style="font-size:12px">世界观词条独立于「小说设定 → 设定库」：设定库词条用于正文选中后关联与悬停预览；世界观词条（可固定、设优先级）会随 AI 写作上下文激活。</div>
-      <div class="st-world-list">
+      <div class="card-head" style="flex-wrap:wrap;gap:6px">
+        <span class="card-title">Mục Thế giới quan nạp AI (${state.worldEntries.length})</span>
+        <input id="st-world-filter-ctx" placeholder="Lọc nhanh thiết lập..." style="max-width:220px">
+        <button class="btn small secondary" data-action="go-view" data-view="terms">Mở Master–Detail trong Thiết lập thế giới →</button>
+        <button class="btn small" data-action="new-world-entry">＋ Tạo nhanh</button>
+      </div>
+      <div class="muted mb-8" style="font-size:12px">Đây là bản xem nhanh. Bạn có thể biên tập trực tiếp, xem lịch sử phiên bản, lọc theo ghim/ưu tiên và đồng bộ 2 chiều với Từ điển bôi đen tại «📘 Thiết lập thế giới → Thiết lập & Thế giới quan».</div>
+      <div class="st-world-list" style="max-height:360px;overflow:auto">
         ${state.worldEntries.length ? state.worldEntries.map((w) => `
-          <div class="st-world-item">
+          <div class="st-world-item" data-st-w-item="${esc((w.title + ' ' + (w.keywords || '')).toLowerCase())}">
             <div class="row">
               <b>${esc(w.title)}</b>
-              ${Number(w.is_pinned) ? '<span class="chip">固定</span>' : ''}
-              <span class="muted grow" style="font-size:12px">${esc(w.keywords || '无关键词')}</span>
-              <button class="btn small secondary" data-action="edit-world-entry" data-id="${w.id}">编辑</button>
-              <button class="btn small danger" data-action="delete-world-entry" data-id="${w.id}">删</button>
+              ${Number(w.is_pinned) ? '<span class="chip ok">Ghim</span>' : ''}
+              <span class="chip">Ưu tiên ${w.priority ?? 50}</span>
+              <span class="muted grow" style="font-size:12px">${esc(w.keywords || 'Không có từ khóa')}</span>
+              <button class="btn small secondary" data-action="edit-world-entry" data-id="${w.id}">Sửa nhanh</button>
+              <button class="btn small danger" data-action="delete-world-entry" data-id="${w.id}">Xóa</button>
             </div>
             <div class="muted" style="font-size:12px;padding-top:4px">${esc((w.content || '').slice(0, 120))}</div>
           </div>
-        `).join('') : '<div class="muted">暂无世界观词条</div>'}
+        `).join('') : '<div class="muted">Chưa có mục thế giới quan nào</div>'}
       </div>
     </div>`;
+  void loadStContextDiagnostics();
 }
 
 // ---------- T6：五组独立页面（各自独立 load / render / 空态 / 错误态） ----------
@@ -7580,9 +8571,115 @@ async function renderEditRulesPage(content) {
     + renderEditRulesCard();
 }
 
+function renderWorkStyleGuideCard() {
+  const w = state.work || {};
+  return `
+    <div class="card mb-12" style="border-left:3px solid var(--primary)">
+      <div class="card-head">
+        <span class="card-title">📐 Khung Văn phong & Quy tắc Cấm (Tác phẩm)</span>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <button class="btn small secondary" data-action="redline-manage">⚙️ Từ cấm / Rào chắn</button>
+          <button class="btn small secondary" data-action="view-style-contract">📜 Xem Hợp đồng văn phong</button>
+          <button class="btn small secondary" data-action="open-redline-scan">🧪 Quét thử bản thảo</button>
+        </div>
+      </div>
+      <div class="form-grid">
+        <div class="field"><label>Ngôi kể (narrative_pov)</label><input id="ws-pov" value="${esc(w.narrative_pov || '')}" placeholder="VD: Ngôi thứ 3 toàn tri / bán hạn chế"></div>
+        <div class="field"><label>Mục tiêu chữ / chương</label><input id="ws-words" type="number" min="200" step="50" value="${Number(w.default_chapter_words) || 2000}"></div>
+        <div class="field full"><label>Yêu cầu văn phong mong muốn (style_positive)</label><textarea id="ws-positive" rows="3" placeholder="Tỷ trọng nhịp truyện, giọng văn, kỷ luật viết tích cực nạp thẳng vào Hợp đồng văn phong AI...">${esc(w.style_positive || '')}</textarea></div>
+        <div class="field full"><label>Ghi chú cốt lõi tác giả (author_note)</label><textarea id="ws-note" rows="2" placeholder="Các neo SSOT hoặc nguyên tắc không bao giờ được phá...">${esc(w.author_note || '')}</textarea></div>
+      </div>
+      <div class="row mt-8">
+        <span class="muted grow" style="font-size:12px">Mọi thay đổi ở đây cập nhật trực tiếp vào tầng <code>redlines / style_contract</code> và thông số tác phẩm.</span>
+        <button class="btn small" data-action="save-work-style">💾 Lưu khung văn phong</button>
+      </div>
+    </div>`;
+}
+
+async function saveWorkStyleGuide() {
+  if (!state.workId || !state.work) return;
+  const narrative_pov = ($('#ws-pov')?.value || '').trim();
+  const default_chapter_words = Math.max(200, Number($('#ws-words')?.value) || 2000);
+  const style_positive = ($('#ws-positive')?.value || '').trim();
+  const author_note = ($('#ws-note')?.value || '').trim();
+  try {
+    const saved = await api(`/works/${state.workId}`, {
+      method: 'PUT',
+      body: { narrative_pov, default_chapter_words, style_positive, author_note }
+    });
+    state.work = saved;
+    state.aiContext = null;
+    toast('Đã lưu khung văn phong tác phẩm', 'success');
+    await render();
+  } catch (e) {
+    toast('Không lưu được khung văn phong: ' + e.message, 'error');
+  }
+}
+
+async function openStyleContractModal() {
+  if (!state.workId) return;
+  try {
+    const activeCh = state.chapters.find((c) => c.id === state.currentChapterId) || state.chapters[0];
+    const [redRes, ctx] = await Promise.all([
+      api(`/novel/redlines?work_id=${state.workId}`),
+      activeCh ? api(`/novel/context?work_id=${state.workId}&chapter_id=${activeCh.id}`) : Promise.resolve(null),
+    ]);
+    const contractText = ctx?.style_contract || '';
+    const intentLayer = (ctx?.layers || []).find((l) => l.id === 'author_intent');
+    openModal({
+      title: `📜 Hợp đồng văn phong đang nạp cho AI (${(redRes.redlines || []).length} quy tắc)`,
+      large: true,
+      body: `
+        <div class="muted mb-8">Đây là toàn bộ chỉ thị văn phong + từ cấm mà AI nhận được khi viết chương${activeCh ? ` («${esc(activeCh.title)}»)` : ''}:</div>
+        <pre style="white-space:pre-wrap;font-size:12.5px;background:var(--bg);padding:10px;border-radius:8px;max-height:320px;overflow:auto">${esc(contractText || '(Chưa có hợp đồng)')}</pre>
+        ${intentLayer?.text ? `<div class="mt-8"><b>Tầng Chủ đích & Văn mẫu:</b><pre style="white-space:pre-wrap;font-size:12.5px;background:var(--bg);padding:10px;border-radius:8px;max-height:220px;overflow:auto">${esc(intentLayer.text)}</pre></div>` : ''}`,
+      footer: '<button class="btn secondary" data-close-modal>Đóng</button>'
+    });
+  } catch (e) {
+    toast('Không tải được hợp đồng: ' + e.message, 'error');
+  }
+}
+
+function openRedlineScanModal() {
+  const activeCh = state.chapters.find((c) => c.id === state.currentChapterId) || null;
+  const plain = String(activeCh?.content || '').replace(/<[^>]+>/g, '\n').trim();
+  openModal({
+    title: '🧪 Quét thử Từ cấm / Văn phong AI trên đoạn văn',
+    large: true,
+    body: `
+      <div class="muted mb-8">Dán đoạn văn bất kỳ (hoặc kiểm tra chương đang chọn) để thử toàn bộ quy tắc từ cấm + miễn trừ mà không tốn quota AI.</div>
+      <textarea id="scan-test-text" rows="8" style="width:100%" placeholder="Dán văn bản cần kiểm tra...">${esc(plain.slice(0, 8000))}</textarea>
+      <div class="row mt-8" style="gap:8px;align-items:center">
+        <label class="row" style="gap:6px;font-weight:400"><input type="checkbox" id="scan-skip-dlg" checked> Bỏ qua lời thoại trong ngoặc kép</label>
+        <div class="grow"></div>
+        <button class="btn small" data-action="run-redline-scan">🔍 Quét ngay</button>
+      </div>
+      <div id="scan-test-result" class="mt-8 muted">Chưa chạy quét.</div>`,
+    footer: '<button class="btn secondary" data-close-modal>Đóng</button>'
+  });
+}
+
+async function runRedlineScanTest() {
+  const text = $('#scan-test-text')?.value || '';
+  const skip_dialogue = !!$('#scan-skip-dlg')?.checked;
+  const out = $('#scan-test-result');
+  if (!out) return;
+  try {
+    const res = await api('/novel/scan', { method: 'POST', body: { work_id: state.workId, text, skip_dialogue } });
+    const hits = res.hits || [];
+    out.innerHTML = hits.length
+      ? `<div class="redline-scan warn mb-8">Phát hiện <b>${Number(res.total || 0)}</b> lần chạm quy tắc (${hits.length} mẫu):</div>
+         <div class="proposal-box">${hits.map((h) => `<div class="tree-item"><b>[${esc(h.kind)}] ${esc(h.pattern)}</b> × ${h.count}${h.note ? ` <span class="muted">— ${esc(h.note)}</span>` : ''}${h.sample ? `<div class="muted" style="font-size:12px">Trích: “…${esc(h.sample)}…”</div>` : ''}</div>`).join('')}</div>`
+      : '<div class="redline-scan ok">✓ Sạch: Không chạm bất kỳ quy tắc cấm nào!</div>';
+  } catch (e) {
+    out.innerHTML = `<div class="redline-scan warn">Lỗi quét: ${esc(e.message)}</div>`;
+  }
+}
+
 async function renderAuthorStylePage(content) {
   await loadAuthorStyle();
   content.innerHTML = aiSubPageHead('🖋️ 作者样文与文风档案', 'author_style', '样文 / 文风档案 / 作者意图与版本；样文变化只使风格派生数据失效')
+    + renderWorkStyleGuideCard()
     + renderAuthorStyleCard();
 }
 
@@ -7695,52 +8792,196 @@ async function renderMemory(content) {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">🧠 长期记忆 / 故事摘要 ${helpDot('long_memory')}</h1>
-        <div class="page-sub">记录已经发生的重要剧情、伏笔、角色状态变化，AI 写作时会自动带入，用于长篇小说记忆与上下文压缩</div>
+        <h1 class="page-title">🧠 Ký ức dài hạn & Tóm tắt cốt truyện ${helpDot('long_memory')}</h1>
+        <div class="page-sub">Lưu các biến cố lớn, phục bút và trạng thái nhân vật quan trọng để AI luôn nhớ khi viết dài kỳ</div>
       </div>
     </div>
     <div class="card mb-12">
-      <div class="card-head">
-        <span class="card-title">📚 故事记忆</span>
-        <div class="row">
-          <button class="btn small secondary" data-action="open-proposal-confirm" title="AI 生成任务里提交的事件/记忆提案，确认后才会写入账本">📥 待确认提案</button>
-          <button class="btn small secondary" data-action="ai-gen-memory" title="AI 起草/更新长期记忆">✨ AI 起草记忆</button>
-          <button class="btn small secondary" data-action="compress-story-memory">🧠 自动压缩记忆</button>
-          <button class="btn small secondary" data-action="open-memory-versions" title="每次保存记忆都会留版本快照，可回滚/对比">🕘 历史版本</button>
-          <button class="btn small" data-action="save-story-memory">保存记忆</button>
+      <div class="card-head" style="flex-wrap:wrap;gap:6px">
+        <span class="card-title">📚 Ký ức cốt truyện</span>
+        <div class="row" style="flex-wrap:wrap;gap:6px">
+          <button class="btn small secondary" data-action="open-proposal-confirm" title="Các đề xuất sự kiện/ký ức do AI gửi lên đang chờ tác giả duyệt">📥 Đề xuất chờ duyệt</button>
+          <button class="btn small secondary" data-action="ai-gen-memory" title="Nhờ AI soạn hoặc cập nhật bản tóm tắt ký ức">✨ AI Soạn ký ức</button>
+          <button class="btn small secondary" data-action="compress-story-memory">🧠 Nén ký ức tự động</button>
+          <button class="btn small secondary" data-action="open-memory-versions" title="Mỗi lần lưu đều tạo bản chụp an toàn để đối chiếu hoặc khôi phục">🕘 Lịch sử</button>
+          <button class="btn small" data-action="save-story-memory">💾 Lưu ký ức</button>
         </div>
       </div>
-      <textarea id="story-memory-input" rows="8" placeholder="记录已经发生的重要剧情、伏笔、角色状态变化，AI 写作时会自动带入。"></textarea>
-      <div class="muted mt-8">💡 这条记忆与正文写作、AI 上下文联动，保存后会在 AI 写作时作为长期记忆传入。</div>
+      <textarea id="story-memory-input" rows="9" placeholder="Ghi lại diễn biến then chốt, manh mối phục bút, thay đổi cảnh giới/thế lực... AI sẽ nạp đoạn này làm ký ức dài hạn khi viết."></textarea>
+      <div class="memory-health-bar">
+        <span id="memory-char-counter" class="muted">Đang tải...</span>
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <button class="btn small secondary" id="mem-events-btn" data-action="open-ledger-modal" data-kind="events">📒 Sổ sự kiện (...)</button>
+          <button class="btn small secondary" id="mem-foreshadows-btn" data-action="open-ledger-modal" data-kind="foreshadows">📌 Phục bút mở (...)</button>
+        </div>
+      </div>
+      <div class="muted mt-8" style="font-size:12px">💡 Khuyến nghị nén không mất thông tin (zero-loss) dưới <b>${MEMORY_RECOMMENDED_CHARS}</b> ký tự nếu tóm tắt quá dài, hoặc dùng Sổ sự kiện / Phục bút để neo chi tiết phụ.</div>
       <div id="memory-auto-compress" class="mt-8"></div>
     </div>
     <div class="card mb-12">
-      <div class="card-head"><span class="card-title">章节作者注（联动） ${helpDot('chapter_note')}</span></div>
+      <div class="card-head">
+        <span class="card-title">🧩 Phân đoạn Ký ức theo mốc chương</span>
+        <span class="muted" style="font-size:12px">Tự động bảo toàn nguyên chữ, không cắt ngang từ khi &lt; 1.200 ký tự</span>
+      </div>
+      <div id="memory-segments-slot" class="muted" style="font-size:13px">Đang tải phân đoạn…</div>
+    </div>
+    <div class="card mb-12">
+      <div class="card-head"><span class="card-title">Ghi chú tác giả theo chương ${helpDot('chapter_note')}</span></div>
       ${state.chapters.length ? `
         <select id="st-chapter-select" class="mb-8">
           ${state.chapters.map((ch) => `<option value="${ch.id}" ${currentChapter?.id === ch.id ? 'selected' : ''}>${esc(ch.title)}</option>`).join('')}
         </select>
-        <textarea id="st-chapter-author-note" rows="3" placeholder="当前章节额外的 AI 提示">${esc(currentChapter?.author_note || '')}</textarea>
+        <textarea id="st-chapter-author-note" rows="3" placeholder="Chỉ dẫn AI riêng cho chương đang chọn">${esc(currentChapter?.author_note || '')}</textarea>
         <div class="row mt-8">
-          <span class="muted">章节级作者注会与作品作者注一起进入 AI 上下文</span>
+          <span class="muted">Ghi chú cấp chương sẽ đi cùng ghi chú cấp truyện vào ngữ cảnh AI</span>
           <div class="grow"></div>
-          <button class="btn small secondary" data-action="ai-gen-chapter-note" title="AI 起草当前章节作者注">✨ AI 起草</button>
-          <button class="btn small" data-action="save-st-chapter-note" data-id="${currentChapter?.id || ''}">保存章节作者注</button>
+          <button class="btn small secondary" data-action="ai-gen-chapter-note" title="AI gợi ý ghi chú cho chương này">✨ AI Gợi ý</button>
+          <button class="btn small" data-action="save-st-chapter-note" data-id="${currentChapter?.id || ''}">Lưu ghi chú chương</button>
         </div>
-      ` : '<div class="muted">当前作品还没有章节</div>'}
+      ` : '<div class="muted">Tác phẩm hiện chưa có chương nào</div>'}
     </div>`;
   loadStoryMemory();
   loadMemoryAutoCompress();
 }
 
+function updateMemoryCounterUi(text) {
+  const el = $('#memory-char-counter');
+  if (!el) return;
+  const len = String(text || '').length;
+  const over = len > MEMORY_RECOMMENDED_CHARS;
+  el.style.color = over ? 'var(--warning)' : 'var(--success)';
+  el.textContent = over
+    ? `⚠️ ${len} / ${MEMORY_RECOMMENDED_CHARS} ký tự — nên nén hoặc tinh gọn giữ mốc zero-loss`
+    : `✓ ${len} / ${MEMORY_RECOMMENDED_CHARS} ký tự (gọn, an toàn nạp AI)`;
+}
+
+async function refreshMemoryLedgerCounts() {
+  if (!state.workId) return;
+  const evBtn = $('#mem-events-btn');
+  const fsBtn = $('#mem-foreshadows-btn');
+  try {
+    const [evRes, fsRes] = await Promise.all([
+      api(`/novel/events?work_id=${state.workId}&limit=100`).catch(() => null),
+      api(`/novel/foreshadows?work_id=${state.workId}&status=open`).catch(() => null)
+    ]);
+    if (evBtn && evRes) evBtn.textContent = `📒 Sổ sự kiện (${(evRes.events || []).length})`;
+    if (fsBtn && fsRes) fsBtn.textContent = `📌 Phục bút mở (${(fsRes.foreshadows || []).length})`;
+  } catch (_) {}
+}
+
+async function openLedgerQuickModal(kind) {
+  if (!state.workId) return;
+  try {
+    if (kind === 'foreshadows') {
+      const data = await api(`/novel/foreshadows?work_id=${state.workId}&status=all`);
+      const rows = data.foreshadows || [];
+      const chOpts = ['<option value="">(Vĩ mô / Liên chương)</option>', ...state.chapters.map((c) => `<option value="${c.id}">${esc(c.title)}</option>`)].join('');
+      const stBadge = (st) => st === 'resolved' ? ['Đã thu', 'ok'] : (st === 'dropped' ? ['Đã bỏ', ''] : ['Chưa thu', 'warn']);
+      openModal({
+        title: `📌 Sổ Phục bút (${rows.length})`,
+        large: true,
+        body: `
+          <div class="card mb-12">
+            <div class="row" style="gap:6px;flex-wrap:wrap">
+              <select id="new-fs-chapter" style="max-width:240px">${chOpts}</select>
+              <input id="new-fs-summary" class="grow" placeholder="Mô tả manh mối phục bút mới cần cài cắm / thu hồi...">
+              <button class="btn small" data-action="ledger-add-event" data-kind="foreshadow">＋ Thêm phục bút</button>
+            </div>
+          </div>
+          ${rows.length ? `<div class="proposal-box">${rows.map((f) => {
+            const st = f.foreshadow_status || 'open';
+            const [lbl, cls] = stBadge(st);
+            return `<div class="row tree-item" style="flex-wrap:wrap;gap:6px">
+              <span class="chip ${cls}">${esc(lbl)}</span>
+              <span class="grow">${esc(f.summary || f.text || '')}</span>
+              ${st === 'open'
+                ? `<button class="btn small" data-action="ledger-fs-status" data-id="${f.id}" data-status="resolved">Đã thu</button>
+                   <button class="btn small secondary" data-action="ledger-fs-status" data-id="${f.id}" data-status="dropped">Bỏ qua</button>`
+                : `<button class="btn small secondary" data-action="ledger-fs-status" data-id="${f.id}" data-status="open">Mở lại</button>`}
+            </div>`;
+          }).join('')}</div>` : '<div class="muted">Chưa có phục bút nào được ghi nhận.</div>'}`,
+        footer: '<button class="btn secondary" data-close-modal>Đóng</button>'
+      });
+      return;
+    }
+    const data = await api(`/novel/events?work_id=${state.workId}&limit=200`);
+    const rows = data.events || [];
+    const chOpts = ['<option value="">(Mốc chung toàn truyện)</option>', ...state.chapters.map((c) => `<option value="${c.id}">${esc(c.title)}</option>`)].join('');
+    openModal({
+      title: `📒 Sổ sự kiện cốt truyện (${rows.length})`,
+      large: true,
+      body: `
+        <div class="card mb-12">
+          <div class="row mb-8" style="gap:6px;flex-wrap:wrap">
+            <select id="new-ev-kind" style="max-width:140px">
+              <option value="event">event (Sự kiện)</option>
+              <option value="milestone">milestone (Cột mốc)</option>
+              <option value="tech_unlock">tech_unlock (Công nghệ)</option>
+            </select>
+            <select id="new-ev-chapter" style="max-width:220px">${chOpts}</select>
+            <input id="new-ev-summary" class="grow" placeholder="Ghi sự kiện / cột mốc mới vào sổ...">
+            <button class="btn small" data-action="ledger-add-event" data-kind="custom">＋ Ghi vào sổ</button>
+          </div>
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <input id="ev-filter-q" class="grow" placeholder="Tìm nhanh trong sổ sự kiện...">
+            <select id="ev-filter-kind" style="max-width:160px">
+              <option value="all">Tất cả loại</option>
+              <option value="event">event</option>
+              <option value="milestone">milestone</option>
+              <option value="tech_unlock">tech_unlock</option>
+              <option value="foreshadow">foreshadow</option>
+            </select>
+          </div>
+        </div>
+        <div id="ev-modal-list" class="proposal-box">${rows.length ? rows.map((e) => `
+          <div class="row tree-item" data-ev-kind="${esc(e.kind || 'event')}" data-ev-text="${esc(String(e.summary || '').toLowerCase())}" style="flex-wrap:wrap;gap:6px">
+            <span class="chip">${esc(e.kind || 'event')}</span>
+            <span class="grow">${esc(e.summary || '')}</span>
+            <span class="muted" style="font-size:11px">#${e.id}</span>
+          </div>`).join('') : '<div class="muted">Chưa có sự kiện nào trong sổ.</div>'}</div>`,
+      footer: '<button class="btn secondary" data-close-modal>Đóng</button>'
+    });
+  } catch (e) {
+    toast('Không tải được dữ liệu: ' + e.message, 'error');
+  }
+}
+
+function filterLedgerEventsModal() {
+  const q = ($('#ev-filter-q')?.value || '').trim().toLowerCase();
+  const kind = $('#ev-filter-kind')?.value || 'all';
+  $$('#ev-modal-list [data-ev-kind]').forEach((row) => {
+    const matchKind = kind === 'all' || row.dataset.evKind === kind;
+    const matchQ = !q || (row.dataset.evText || '').includes(q);
+    row.hidden = !(matchKind && matchQ);
+  });
+}
+
 async function loadStoryMemory() {
   const el = $('#story-memory-input');
   if (!el) return;
+  const segSlot = $('#memory-segments-slot');
   try {
     const data = await api(`/story_memory?work_id=${state.workId}`);
     el.value = data.summary || '';
-  } catch (_) { /* 忽略加载失败 */ }
+    updateMemoryCounterUi(el.value);
+    if (segSlot) {
+      const segs = Array.isArray(data.segments) ? data.segments : [];
+      segSlot.innerHTML = segs.length
+        ? `<div class="proposal-box">${segs.map((s) => `
+            <div class="tree-item" style="flex-direction:column;align-items:flex-start;gap:4px">
+              <div class="row" style="gap:6px;width:100%">
+                <span class="chip">Chương ${Number(s.from_chapter || 1)}–${Number(s.to_chapter || s.from_chapter || 1)}</span>
+                <span class="muted" style="font-size:12px">${String(s.summary || '').length} ký tự · rev ${Number(s.revision || 1)}</span>
+              </div>
+              <div style="font-size:13px;line-height:1.5;white-space:pre-wrap">${esc(s.summary || '')}</div>
+            </div>`).join('')}</div>`
+        : '<div class="muted">Chưa có phân đoạn ký ức. Nhấn "🤖 Tự động nén" sau khi có nhiều chương để tạo phân đoạn.</div>';
+    }
+  } catch (_) {
+    if (segSlot) segSlot.innerHTML = '<div class="muted">Không tải được phân đoạn ký ức.</div>';
+  }
   refreshProposalBadge();
+  refreshMemoryLedgerCounts();
 }
 
 // 更新「待确认提案」按钮上的数量角标（无提案时显示 0）。
@@ -7998,6 +9239,7 @@ async function saveWorldEntry() {
   const data = collectModalData(modal);
   data.work_id = Number(data.work_id);
   data.is_pinned = data.is_pinned ? 1 : 0;
+  data.priority = Math.max(0, Math.min(100, Number(data.priority ?? 60)));
   data.position = Number(data.position || 0);
   const id = $('[data-action="save-world-entry"]')?.dataset.id;
   try {
@@ -8005,23 +9247,211 @@ async function saveWorldEntry() {
       ? await api(`/world_entries/${id}`, { method: 'PUT', body: data })
       : await api('/world_entries', { method: 'POST', body: data });
     upsertState('worldEntries', saved);
+    state.currentWorldEntryId = saved.id;
     closeModal();
     await render();
-    toast('世界观词条已保存', 'success');
+    toast('Đã lưu mục thế giới quan', 'success');
   } catch (e) {
-    toast('保存失败：' + e.message, 'error');
+    toast('Lưu thất bại: ' + e.message, 'error');
+  }
+}
+
+async function saveWorldInline(id) {
+  const entryId = Number(id);
+  const title = $('#world-inline-title')?.value?.trim() || '';
+  if (!title) { toast('Tên mục thế giới quan không được trống', 'error'); return; }
+  const payload = {
+    work_id: state.workId,
+    title,
+    keywords: $('#world-inline-keywords')?.value?.trim() || '',
+    priority: Math.max(0, Math.min(100, Number($('#world-inline-priority')?.value ?? 50))),
+    position: Number($('#world-inline-position')?.value ?? 0),
+    is_pinned: $('#world-inline-pinned')?.checked ? 1 : 0,
+    content: $('#world-inline-content')?.value || ''
+  };
+  try {
+    const saved = await api(`/world_entries/${entryId}`, { method: 'PUT', body: payload });
+    upsertState('worldEntries', saved);
+    state.currentWorldEntryId = saved.id;
+    await render();
+    toast('Đã lưu thay đổi & ghi bản chụp lịch sử mới', 'success');
+  } catch (e) {
+    toast('Lưu thất bại: ' + e.message, 'error');
+  }
+}
+
+async function openWorldVersionsModal(entryId) {
+  const entry = state.worldEntries.find((w) => w.id === Number(entryId));
+  if (!entry) return;
+  let data;
+  try {
+    data = await api(`/novel/world_entries/versions?entry_id=${entry.id}`);
+  } catch (e) {
+    toast('Không đọc được lịch sử phiên bản: ' + e.message, 'error');
+    return;
+  }
+  const versions = data.versions || [];
+  openModal({
+    title: `🕘 Lịch sử phiên bản · ${entry.title} (hiện tại v${data.current_version ?? '?'})`,
+    large: true,
+    body: versions.length ? `
+      <div class="muted mb-8">Mỗi lần lưu sẽ tạo thêm phiên bản mới (không ghi đè lịch sử cũ). Bấm «So với hiện tại» hoặc «Khôi phục bản này».</div>
+      <div class="proposal-box">${versions.map((v) => `
+        <div class="card mb-8" style="padding:10px 12px">
+          <div class="row" style="flex-wrap:wrap;gap:6px">
+            <span class="chip ${v.version === data.current_version ? 'ok' : ''}">v${v.version}${v.version === data.current_version ? ' · hiện tại' : ''}</span>
+            <b>${esc(v.title || entry.title)}</b>
+            <span class="muted" style="font-size:11.5px">${esc(v.created_at || '')}</span>
+            ${v.note ? `<span class="chip">${esc(v.note)}</span>` : ''}
+            <div class="grow"></div>
+            <button class="btn small secondary" data-action="world-version-diff" data-entry="${entry.id}" data-version="${v.version}">👁 So khác biệt</button>
+            ${v.version !== data.current_version ? `<button class="btn small" data-action="world-version-rollback" data-entry="${entry.id}" data-version="${v.version}">↩️ Khôi phục</button>` : ''}
+          </div>
+          <div class="muted mt-4" style="font-size:12px;white-space:pre-wrap">${esc((v.content || '').slice(0, 180))}${(v.content || '').length > 180 ? '…' : ''}</div>
+          <div id="world-ver-diff-${v.version}" class="mt-8" hidden></div>
+        </div>`).join('')}</div>` : '<div class="muted">Chưa có bản chụp lịch sử nào cho mục này.</div>',
+    footer: '<button class="btn secondary" data-close-modal>Đóng</button>'
+  });
+}
+
+async function toggleWorldVersionDiff(entryId, version) {
+  const slot = $(`#world-ver-diff-${version}`);
+  if (!slot) return;
+  if (!slot.hidden) { slot.hidden = true; return; }
+  const entry = state.worldEntries.find((w) => w.id === Number(entryId));
+  if (!entry) return;
+  try {
+    const data = await api(`/novel/world_entries/versions?entry_id=${entry.id}`);
+    const target = (data.versions || []).find((v) => v.version === Number(version));
+    if (!target) return;
+    const ops = diffSentences(target.content || '', entry.content || '');
+    slot.innerHTML = `<div class="diff-view">${ops.map((op) => {
+      if (op.t === 'same') return `<div class="diff-p">${esc(op.x)}</div>`;
+      if (op.t === 'del') return `<div class="diff-p diff-del">${esc(op.x)}</div>`;
+      return `<div class="diff-p diff-add">${esc(op.x)}</div>`;
+    }).join('') || '<div class="muted">Nội dung hoàn toàn giống bản hiện tại</div>'}</div>`;
+    slot.hidden = false;
+  } catch (e) {
+    toast('Lỗi so sánh: ' + e.message, 'error');
+  }
+}
+
+async function rollbackWorldVersion(entryId, version) {
+  if (!confirm(`Khôi phục mục thế giới quan này về phiên bản v${version}? Hệ thống sẽ giữ lại lịch sử cũ và tạo phiên bản mới.`)) return;
+  try {
+    const rb = await api('/novel/world_entries/rollback', {
+      method: 'POST',
+      body: { entry_id: Number(entryId), version: Number(version), note: `Khôi phục về v${version}` }
+    });
+    const fresh = await api(`/world_entries/${entryId}`);
+    upsertState('worldEntries', fresh);
+    state.currentWorldEntryId = fresh.id;
+    closeModal();
+    await render();
+    toast(`Đã khôi phục từ v${version} → v${rb.version}`, 'success');
+  } catch (e) {
+    toast('Khôi phục thất bại: ' + e.message, 'error');
+  }
+}
+
+async function syncWorldToTerm(entryId) {
+  const w = state.worldEntries.find((x) => x.id === Number(entryId));
+  if (!w) return;
+  const norm = String(w.title || '').trim().toLowerCase();
+  const existing = state.terms.find((t) => String(t.title || '').trim().toLowerCase() === norm);
+  if (existing && !confirm(`Từ điển bôi đen đã có mục «${existing.title}». Ghi đè nội dung từ Thế giới quan sang?`)) return;
+  try {
+    const payload = { work_id: state.workId, title: w.title, tags: w.keywords || '', content: w.content || '' };
+    const saved = existing
+      ? await api(`/terms/${existing.id}`, { method: 'PUT', body: payload })
+      : await api('/terms', { method: 'POST', body: payload });
+    upsertState('terms', saved);
+    state.termsCache.set(saved.id, saved);
+    state.currentTermId = saved.id;
+    toast(existing ? `Đã cập nhật «${saved.title}» trong Từ điển bôi đen` : `Đã chép «${saved.title}» sang Từ điển bôi đen`, 'success');
+  } catch (e) {
+    toast('Đồng bộ thất bại: ' + e.message, 'error');
+  }
+}
+
+async function loadWorldPreviewResult(chapterId) {
+  const box = $('#wp-result');
+  if (!box || !state.workId) return;
+  box.innerHTML = '<div class="muted">Đang tính toán mức kích hoạt…</div>';
+  try {
+    const data = await api(`/novel/world_preview?work_id=${state.workId}&chapter_id=${chapterId || 0}`);
+    const we = data.world_entries || [];
+    const te = data.terms || [];
+    const weOver = data.world_total_chars > 3000;
+    const teOver = data.terms_total_chars > 800;
+    box.innerHTML = `
+      <div class="card mb-12">
+        <div class="card-head">
+          <span class="card-title">🌐 Thế giới quan kích hoạt (${we.length})</span>
+          <span class="chip ${weOver ? 'warn' : 'ok'}">${data.world_total_chars}/3000 ký tự</span>
+        </div>
+        ${we.length ? we.map((w) => `
+          <div class="row tree-item" style="gap:6px;flex-wrap:wrap">
+            <span class="chip ${w.is_pinned ? 'ok' : ''}">${w.is_pinned ? '📌 Luôn nạp' : `Ưu tiên ${w.priority}`}</span>
+            <b class="grow">${esc(w.title)}</b>
+            <span class="muted" style="font-size:12px">${w.matched_keywords.length ? `Khớp: ${esc(w.matched_keywords.slice(0, 5).join(', '))}` : (w.is_pinned ? 'Ghim cố định' : '')}</span>
+            <span class="chip ${w.chars > 600 ? 'warn' : ''}">${w.chars} ký tự</span>
+          </div>`).join('') : '<div class="muted">Không có mục thế giới quan nào kích hoạt.</div>'}
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">📖 Thuật ngữ kích hoạt (Top ${te.length}/12)</span>
+          <span class="chip ${teOver ? 'warn' : 'ok'}">${data.terms_total_chars}/800 ký tự</span>
+        </div>
+        ${te.length ? te.map((t) => `
+          <div class="row tree-item" style="gap:6px;flex-wrap:wrap">
+            <b class="grow">${esc(t.title)}</b>
+            <span class="muted" style="font-size:12px">${esc(t.tags || '')}</span>
+            <span class="chip">${t.chars} ký tự</span>
+          </div>`).join('') : '<div class="muted">Không có thuật ngữ nào kích hoạt.</div>'}
+      </div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="muted">Lỗi kiểm tra kích hoạt: ${esc(e.message)}</div>`;
+  }
+}
+
+async function promoteTermToWorld(termId) {
+  const t = state.terms.find((x) => x.id === Number(termId));
+  if (!t) return;
+  const norm = String(t.title || '').trim().toLowerCase();
+  const existing = state.worldEntries.find((w) => String(w.title || '').trim().toLowerCase() === norm);
+  if (existing && !confirm(`Mục nạp AI đã có «${existing.title}». Cập nhật nội dung từ Từ điển bôi đen sang?`)) return;
+  try {
+    const payload = {
+      work_id: state.workId,
+      title: t.title,
+      keywords: existing?.keywords || t.tags || t.title,
+      content: t.content || '',
+      is_pinned: existing ? Number(existing.is_pinned) : 0,
+      priority: existing?.priority ?? 60,
+      position: existing?.position ?? state.worldEntries.length
+    };
+    const saved = existing
+      ? await api(`/world_entries/${existing.id}`, { method: 'PUT', body: payload })
+      : await api('/world_entries', { method: 'POST', body: payload });
+    upsertState('worldEntries', saved);
+    state.currentWorldEntryId = saved.id;
+    toast(existing ? `Đã cập nhật «${saved.title}» bên Mục nạp AI` : `Đã đưa «${saved.title}» sang Mục nạp AI`, 'success');
+  } catch (e) {
+    toast('Chuyển thất bại: ' + e.message, 'error');
   }
 }
 
 async function deleteWorldEntry(id) {
-  if (!confirm('确定删除该世界观词条？')) return;
+  if (!confirm('Xóa mục thế giới quan này?')) return;
   try {
     await api(`/world_entries/${id}`, { method: 'DELETE' });
     state.worldEntries = state.worldEntries.filter((w) => w.id !== Number(id));
+    if (state.currentWorldEntryId === Number(id)) state.currentWorldEntryId = null;
     await render();
-    toast('已删除', 'success');
+    toast('Đã xóa mục thế giới quan', 'success');
   } catch (e) {
-    toast('删除失败：' + e.message, 'error');
+    toast('Xóa thất bại: ' + e.message, 'error');
   }
 }
 
@@ -8337,58 +9767,58 @@ async function renderAI(content) {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">AI 设置 ${helpDot('model_policy')}</h1>
-        <div class="page-sub">API 配置 · OpenViking 记忆库 · 本地创作内核（dsh）· 工具清单</div>
+        <h1 class="page-title">Thiết lập AI ${helpDot('model_policy')}</h1>
+        <div class="page-sub">Cấu hình API · Kho nhớ OpenViking · Lõi sáng tác cục bộ (DSH) · Danh sách công cụ</div>
       </div>
       <div class="page-actions">
-        <button class="btn" data-action="new-api-config">＋ 新建 API 配置</button>
+        <button class="btn" data-action="new-api-config">＋ Thêm cấu hình API</button>
       </div>
     </div>
     <div id="stale-banner" class="stale-banner" hidden></div>
     <div class="card mb-12">
-      <div class="muted">当前使用：<b>${configs.find((c) => c.id === state.activeConfigId)?.name || '未选择'}</b></div>
-      <div class="muted mt-8">API Key 只保存在本机 SQLite 数据库中，不会上传到任何第三方服务器（除你配置的 AI 服务商）。</div>
+      <div class="muted">Đang dùng: <b>${configs.find((c) => c.id === state.activeConfigId)?.name || 'Chưa chọn'}</b></div>
+      <div class="muted mt-8">API Key chỉ lưu cục bộ trong SQLite trên máy của bạn, không gửi đi bất kỳ máy chủ trung gian nào khác ngoài nhà cung cấp AI bạn cấu hình.</div>
     </div>
     <div class="grid cols-2">
       ${configs.map((c) => {
         const t = state.apiTestResults[c.id];
         const testLine = t
-          ? `<div class="muted mt-8" style="font-size:12px">上次测试：<span style="color:${t.ok ? 'var(--green,#22c55e)' : 'var(--red,#ef4444)'}">${t.ok ? '✓ 连接成功' : '✗ 连接失败'}</span> · ${esc(t.at || '')}${t.msg ? `（${esc(t.msg)}）` : ''}</div>`
+          ? `<div class="muted mt-8" style="font-size:12px">Kiểm tra gần nhất: <span style="color:${t.ok ? 'var(--green,#22c55e)' : 'var(--red,#ef4444)'}">${t.ok ? '✓ Kết nối thành công' : '✗ Kết nối thất bại'}</span> · ${esc(t.at || '')}${t.msg ? ` (${esc(t.msg)})` : ''}</div>`
           : '';
         return `
         <div class="card">
           <div class="row">
             <b>${esc(c.name)}</b>
-            ${state.activeConfigId === c.id ? '<span class="chip">当前</span>' : ''}
+            ${state.activeConfigId === c.id ? '<span class="chip">Đang dùng</span>' : ''}
             <div class="grow"></div>
-            <button class="btn small secondary" data-action="set-active-config" data-id="${c.id}">设为当前</button>
+            <button class="btn small secondary" data-action="set-active-config" data-id="${c.id}">Đặt mặc định</button>
           </div>
-          <div class="muted mt-8">Base URL：${esc(c.base_url)}</div>
-          <div class="muted">模型：${esc(c.model)}</div>
-          <div class="muted" title="最大 token 是单次生成的字数上限（1 token ≈ 0.6 个汉字），普通写作保持默认即可">温度：${c.temperature} · 最大 token：${c.max_tokens}（单次输出上限）</div>
-          <div class="muted">API Key：${c.api_key ? '••••••' + esc(String(c.api_key).slice(-4)) : '未填写'}</div>
+          <div class="muted mt-8">Base URL: ${esc(c.base_url)}</div>
+          <div class="muted">Mô hình: ${esc(c.model)}</div>
+          <div class="muted" title="Giới hạn token tối đa mỗi lượt sinh chữ (giữ mặc định khi viết bình thường)">Nhiệt độ: ${c.temperature} · Token tối đa: ${c.max_tokens}</div>
+          <div class="muted">API Key: ${c.api_key ? '••••••' + esc(String(c.api_key).slice(-4)) : 'Chưa nhập'}</div>
           ${testLine}
           <div class="row mt-8">
-            <button class="btn small secondary" data-action="test-api-config" data-id="${c.id}">测试连接</button>
-            <button class="btn small secondary" data-action="edit-api-config" data-id="${c.id}">编辑</button>
-            <button class="btn small danger" data-action="delete-api-config" data-id="${c.id}">删除</button>
+            <button class="btn small secondary" data-action="test-api-config" data-id="${c.id}">Kiểm tra kết nối</button>
+            <button class="btn small secondary" data-action="edit-api-config" data-id="${c.id}">Sửa</button>
+            <button class="btn small danger" data-action="delete-api-config" data-id="${c.id}">Xóa</button>
           </div>
         </div>`;
-      }).join('') || '<div class="empty">还没有 API 配置</div>'}
+      }).join('') || '<div class="empty">Chưa có cấu hình API nào</div>'}
     </div>
     ${openVikingCardHtml()}
     ${dshCardHtml()}
     ${toolListCardHtml()}
     <div class="card mt-12">
-      <div class="card-title">提示</div>
-      <div class="muted">DeepSeek 默认 Base URL：https://api.deepseek.com；兼容 OpenAI Chat Completions 格式。若使用其他服务商，可填写对应的 OpenAI 兼容地址。AI 写作/润色等任务现在优先走直连通道（秒级响应），只有需要调用创作内核（角色卡/世界观/红线）的任务才会经过 Harness。</div>
+      <div class="card-title">Ghi chú</div>
+      <div class="muted">Hỗ trợ chuẩn OpenAI Chat Completions (DeepSeek, Gemini OpenAI-compatible, proxy cục bộ...). Các tác vụ nhẹ như chuốt văn/viết mở rộng ưu tiên gọi trực tiếp tốc độ cao; viết sâu cần thẻ nhân vật và thế giới quan sẽ chạy qua DSH.</div>
     </div>
     <div class="card mt-12">
       <div class="card-head">
-        <span class="card-title">AI 报错历史（仅记录最近 5 条，重复错误自动合并）</span>
-        <button class="btn small secondary" data-action="refresh-ai-errors">刷新</button>
+        <span class="card-title">Lịch sử lỗi AI (hiển thị 5 lỗi gần nhất, tự gộp lỗi trùng)</span>
+        <button class="btn small secondary" data-action="refresh-ai-errors">Làm mới</button>
       </div>
-      <div id="ai-error-history" class="ai-error-history"><span class="muted">加载中...</span></div>
+      <div id="ai-error-history" class="ai-error-history"><span class="muted">Đang tải...</span></div>
     </div>`;
   loadAIErrors();
   // 两张新卡各自异步加载：慢/失败都不阻塞页面渲染（失败也只在自己卡里显示原因）。
@@ -8397,17 +9827,17 @@ async function renderAI(content) {
 }
 
 const AI_ACTION_LABELS = {
-  generate_novel: 'AI 自动创建小说',
-  write: 'AI 写作/续写',
-  polish: 'AI 润色',
-  expand: 'AI 扩写',
-  outline: 'AI 细纲',
-  personality: 'AI 性格校对',
-  chat: 'AI 对话',
-  test: '连接测试',
-  harness: 'Harness 深度创作',
-  pipeline: '创作工作台流水线',
-  'settings-gen': '小说设定 AI 生成'
+  generate_novel: 'AI tạo truyện tự động',
+  write: 'AI viết / viết tiếp',
+  polish: 'AI chuốt câu',
+  expand: 'AI viết mở rộng',
+  outline: 'AI lập dàn ý',
+  personality: 'AI kiểm tra tính cách',
+  chat: 'AI đối thoại',
+  test: 'Kiểm tra kết nối',
+  harness: 'Viết sâu qua DSH',
+  pipeline: 'Quy trình sáng tác AI',
+  'settings-gen': 'AI gợi ý thiết lập'
 };
 
 // 拉取最近 AI 报错并渲染到 AI 设置页。
@@ -8452,70 +9882,70 @@ async function renderAICreate(content) {
   content.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">✨ AI 创作</h1>
-        <div class="page-sub">输入一段描述，AI 自动完善设定并创建一本新小说；也可以进入工作台分阶段深度创作</div>
+        <h1 class="page-title">✨ AI Sáng tác</h1>
+        <div class="page-sub">Nhập ý tưởng cốt lõi để AI dựng thiết lập và tạo truyện mới, hoặc chia từng giai đoạn trong Xưởng sáng tác</div>
       </div>
       <div class="page-actions">
-        <button class="btn secondary" data-action="go-view" data-view="ai">🤖 AI 设置</button>
+        <button class="btn secondary" data-action="go-view" data-view="ai">🤖 Thiết lập AI</button>
       </div>
     </div>
     <div class="board-tabs">
-      <button class="board-tab ${tab === 'auto' ? 'active' : ''}" data-action="ai-create-tab" data-tab="auto">✨ 自动创建小说</button>
-      <button class="board-tab ${tab === 'pipeline' ? 'active' : ''}" data-action="ai-create-tab" data-tab="pipeline">🚀 创作工作台</button>
-      <button class="board-tab ${tab === 'history' ? 'active' : ''}" data-action="ai-create-tab" data-tab="history">📜 任务历史</button>
+      <button class="board-tab ${tab === 'auto' ? 'active' : ''}" data-action="ai-create-tab" data-tab="auto">✨ Tạo truyện tự động</button>
+      <button class="board-tab ${tab === 'pipeline' ? 'active' : ''}" data-action="ai-create-tab" data-tab="pipeline">🚀 Xưởng sáng tác theo bước</button>
+      <button class="board-tab ${tab === 'history' ? 'active' : ''}" data-action="ai-create-tab" data-tab="history">📜 Lịch sử tác vụ</button>
     </div>
     <div class="ai-create-section" data-section="auto" ${sectionHidden('auto')}>
       <div class="card mb-12">
-        <div class="mb-8"><b>输入一段关于小说的描述</b></div>
-        <textarea id="ai-create-prompt" rows="8" placeholder="例如：主角穿越到修仙世界，天生没有灵根，却意外觉醒了可以吞噬万物天赋。他从一个小家族开始，一步步走向巅峰……"></textarea>
+        <div class="mb-8"><b>Mô tả ý tưởng câu chuyện của bạn</b></div>
+        <textarea id="ai-create-prompt" rows="8" placeholder="Ví dụ: Nhân vật chính xuất thân thợ rèn cảng biển thời công nghiệp hóa, vô tình nắm được bí mật tuyến thủy lộ quân sự và dần bước vào bàn cờ 5 siêu cường..."></textarea>
         <div class="row mt-8">
-          <span class="muted">当前 AI 配置：${config ? esc(config.name) : '未配置'}</span>
+          <span class="muted">Cấu hình AI đang dùng: ${config ? esc(config.name) : 'Chưa cấu hình'}</span>
           <div class="grow"></div>
-          <button class="btn" data-action="ai-create-submit" id="ai-create-submit">✨ AI 自动创建小说</button>
+          <button class="btn" data-action="ai-create-submit" id="ai-create-submit">✨ AI Tạo tiểu thuyết ngay</button>
         </div>
       </div>
       <div class="card">
-        <div class="card-title mb-8">生成进度</div>
-        <div id="ai-create-progress" class="muted">等待开始...</div>
+        <div class="card-title mb-8">Tiến độ khởi tạo</div>
+        <div id="ai-create-progress" class="muted">Đang chờ bắt đầu...</div>
       </div>
     </div>
     <div class="ai-create-section" data-section="pipeline" ${sectionHidden('pipeline')}>
       <div class="card">
         <div class="card-head">
-          <span class="card-title">🚀 AI 创作工作台</span>
+          <span class="card-title">🚀 Xưởng sáng tác AI theo từng bước</span>
           <div class="row">
-            <button class="btn secondary" data-action="pipeline-save">💾 保存为作品</button>
-            <button class="btn secondary" data-action="pipeline-pause-toggle">⏸ 暂停</button>
-            <button class="btn danger small" data-action="pipeline-stop">⏹ 停止</button>
-            <button class="btn" data-action="harness-pipeline-start">开始深度创作</button>
+            <button class="btn secondary" data-action="pipeline-save">💾 Lưu thành tác phẩm</button>
+            <button class="btn secondary" data-action="pipeline-pause-toggle">⏸ Tạm dừng</button>
+            <button class="btn danger small" data-action="pipeline-stop">⏹ Dừng</button>
+            <button class="btn" data-action="harness-pipeline-start">Bắt đầu sáng tác sâu</button>
           </div>
         </div>
-        <div class="field mb-8"><label>创作需求</label><textarea id="pipeline-prompt" rows="4" placeholder="例如：主角穿越到修仙世界，天生没有灵根，却意外觉醒了可以吞噬万物的天赋，从一个小家族开始走向巅峰。"></textarea></div>
+        <div class="field mb-8"><label>Đề bài sáng tác</label><textarea id="pipeline-prompt" rows="4" placeholder="Mô tả bối cảnh, nhân vật trung tâm, xung đột và phong cách mong muốn..."></textarea></div>
         <div class="row mb-8">
-          <label class="muted">创作策略</label>
+          <label class="muted">Chế độ</label>
           <select id="pipeline-mode">
-            <option value="fast">⚡ 快速</option>
-            <option value="balanced" selected>⚖️ 均衡</option>
-            <option value="deep">🔥 深度精修</option>
+            <option value="fast">⚡ Nhanh</option>
+            <option value="balanced" selected>⚖️ Cân bằng</option>
+            <option value="deep">🔥 Tinh chỉnh sâu</option>
           </select>
         </div>
         <div id="pipeline-stages" class="pipeline-stages">
           ${[
-            ['worldview', '🌍 世界观'],
-            ['characters', '👥 角色卡'],
-            ['outline', '📋 分卷/章节大纲'],
-            ['chapters', '📄 正文草稿'],
-            ['review', '🔍 一致性审查']
+            ['worldview', '🌍 Thế giới quan'],
+            ['characters', '👥 Nhân vật'],
+            ['outline', '📋 Quyển / Dàn ý chương'],
+            ['chapters', '📄 Bản nháp chương'],
+            ['review', '🔍 Rà soát nhất quán']
           ].map(([key, label], i) => `
             <div class="pipeline-stage" data-stage="${key}">
               <div class="row">
                 <b>${i + 1}. ${label}</b>
-                <span class="pipeline-status muted">等待</span>
+                <span class="pipeline-status muted">Đang chờ</span>
                 <span class="grow"></span>
-                <button class="btn small secondary" data-action="pipeline-restart-stage" data-stage="${key}">从此重跑</button>
-                <button class="btn small secondary" data-action="pipeline-copy" data-stage="${key}">复制</button>
+                <button class="btn small secondary" data-action="pipeline-restart-stage" data-stage="${key}">Chạy lại từ bước này</button>
+                <button class="btn small secondary" data-action="pipeline-copy" data-stage="${key}">Sao chép</button>
               </div>
-              <textarea class="pipeline-output" data-stage-output="${key}" rows="4" placeholder="生成结果会出现在这里，可手动修改"></textarea>
+              <textarea class="pipeline-output" data-stage-output="${key}" rows="4" placeholder="Kết quả sẽ hiện tại đây và có thể chỉnh sửa trực tiếp"></textarea>
             </div>
           `).join('')}
         </div>
@@ -8523,8 +9953,8 @@ async function renderAICreate(content) {
     </div>
     <div class="ai-create-section" data-section="history" ${sectionHidden('history')}>
       <div class="card">
-        <div class="card-head"><span class="card-title">📜 创作任务历史</span><button class="btn small secondary" data-action="refresh-creation-tasks">刷新</button></div>
-        <div id="creation-task-list" class="muted">加载中...</div>
+        <div class="card-head"><span class="card-title">📜 Lịch sử tác vụ sáng tác</span><button class="btn small secondary" data-action="refresh-creation-tasks">Làm mới</button></div>
+        <div id="creation-task-list" class="muted">Đang tải...</div>
       </div>
     </div>`;
   loadCreationTasks();
@@ -8591,14 +10021,49 @@ function sanitizeAITailLine(raw) {
   return line;
 }
 
+// DSH headless outputs internal English chain-of-thought under `dsh: reasoning:`;
+// collapse those blocks cleanly so the progress card only shows Vietnamese status.
+function sanitizeAITailLines(tail) {
+  const rawLines = String(tail || '').split(/\r?\n/);
+  const out = [];
+  let inReasoning = false;
+  let emittedReasoningHint = false;
+  for (const raw of rawLines) {
+    const clean = sanitizeAITailLine(raw);
+    if (!clean) continue;
+    if (/^dsh:\s*reasoning\b/i.test(clean)) {
+      inReasoning = true;
+      if (!emittedReasoningHint) {
+        out.push('[DSH] AI đang suy luận nội bộ & gọi công cụ…');
+        emittedReasoningHint = true;
+      }
+      continue;
+    }
+    if (inReasoning) {
+      if (/^(dsh:\s*(?!reasoning)|\[|{|✅|❌|⚠)/i.test(clean)) {
+        inReasoning = false;
+      } else {
+        continue;
+      }
+    }
+    const mapped = clean
+      .replace(/^dsh:\s*tool[_ -]?call\b[:\s]*/i, '[DSH] Gọi công cụ: ')
+      .replace(/^dsh:\s*tool\b[:\s]*/i, '[DSH] Công cụ: ')
+      .replace(/^dsh:\s*error\b[:\s]*/i, '[DSH] Lỗi: ')
+      .replace(/^dsh:\s*/i, '[DSH] ');
+    out.push(viText(mapped));
+  }
+  return out.slice(-6);
+}
+
 function showAITaskProgress(stageLabel) {
   const box = $('#ai-task-progress');
   if (!box) return { update() {}, close() {}, setCancel() {}, note() {} };
   const seq = ++aiTaskSeq;
   if (activeAITask && activeAITask.seq !== seq) activeAITask = null;
   box.innerHTML = `
-    <div class="ai-progress-head"><span class="spinner"></span><b>${esc(stageLabel)}</b><span class="ai-progress-time">0:00</span><button class="btn small danger ai-progress-stop" data-action="ai-task-cancel" hidden>停止</button></div>
-    <div class="ai-progress-tail muted">正在启动 AI 引擎（首次运行可能需要 15–30 秒）…</div>`;
+    <div class="ai-progress-head"><span class="spinner"></span><b>${esc(viText(stageLabel))}</b><span class="ai-progress-time">0:00</span><button class="btn small danger ai-progress-stop" data-action="ai-task-cancel" hidden>${esc(viText('停止'))}</button></div>
+    <div class="ai-progress-tail muted">${esc(viText('正在启动 AI 引擎（首次运行可能需要 15–30 秒）…'))}</div>`;
   box.hidden = false;
   const start = Date.now();
   const timeEl = box.querySelector('.ai-progress-time');
@@ -8634,17 +10099,17 @@ function showAITaskProgress(stageLabel) {
     seq,
     update(tail, extraLabel) {
       if (aiTaskSeq !== seq) return; // 已被更新任务卡替换，旧任务不再写屏
-      if (extraLabel && labelEl) labelEl.textContent = extraLabel;
+      if (extraLabel && labelEl) labelEl.textContent = viText(extraLabel);
       if (!tail || !tailEl) return;
       // 进度卡显示最近 6 行并自动滚到底：用户能看到「读上下文→想蓝图→写正文」的真实进展，不再只剩最后一行。
-      const lines = String(tail).split(/\r?\n/).map(sanitizeAITailLine).filter(Boolean).slice(-6);
+      const lines = sanitizeAITailLines(tail);
       if (lines.length) {
         tailEl.textContent = lines.map((l) => (l.length > 160 ? l.slice(0, 160) + '…' : l)).join('\n');
         tailEl.scrollTop = tailEl.scrollHeight;
       }
     },
     note(msg) {
-      if (aiTaskSeq === seq && tailEl) tailEl.textContent = msg;
+      if (aiTaskSeq === seq && tailEl) tailEl.textContent = viText(msg);
     },
     setCancel(fn) {
       explicitCancel = fn || null;
@@ -9729,59 +11194,71 @@ async function savePipelineToWork() {
 
 // ---------- modals / forms ----------
 function openWorkModal(work = null) {
-  const structOpts = ['', '三幕结构', '起承转合', '英雄之旅', '网文式升级流'];
-  const povOpts = ['', '第一人称', '第三人称有限视角', '第三人称全知视角', '多视角切换'];
+  const structOpts = [
+    ['', '(Chưa chọn)'],
+    ['三幕结构', 'Cấu trúc 3 hồi'],
+    ['起承转合', 'Khởi - Thừa - Chuyển - Hợp'],
+    ['英雄之旅', 'Hành trình anh hùng'],
+    ['网文式升级流', 'Tuyến thăng cấp / xây dựng dài kỳ']
+  ];
+  const povOpts = [
+    ['', '(Chưa chọn)'],
+    ['第一人称', 'Ngôi thứ nhất'],
+    ['第三人称有限视角', 'Ngôi thứ ba hạn tri'],
+    ['第三人称全知视角', 'Ngôi thứ ba toàn tri'],
+    ['多视角切换', 'Đa góc nhìn luân phiên']
+  ];
   openModal({
-    title: work ? '编辑作品' : '新建作品',
+    title: work ? 'Sửa thông tin tác phẩm' : 'Tạo tác phẩm mới',
     body: `
       <div class="form-grid">
-        <div class="field full"><label>作品名称</label><input name="title" value="${esc(work?.title || '')}" placeholder="例如：我的第一本小说"></div>
-        <div class="field full"><label>简介</label><textarea name="description" rows="4" placeholder="作品简介、核心卖点等">${esc(work?.description || '')}</textarea></div>
-        <div class="field"><label>每章目标字数</label><input name="default_chapter_words" type="number" min="500" max="20000" step="100" value="${Number(work?.default_chapter_words) || 2000}" title="AI 写作据此把握篇幅（只是范围参考，不是必须填满的配额；不会为凑字数在章尾自动续写）"></div>
-        <div class="field"><label>总章数（0=未规划）</label><input name="total_chapters" type="number" min="0" max="5000" value="${Number(work?.total_chapters) || 0}" title="供大纲与蓝图生成参考"></div>
-        <div class="field"><label>故事结构</label>
-          <select name="story_structure">${structOpts.map((s) => `<option value="${esc(s)}" ${(work?.story_structure || '') === s ? 'selected' : ''}>${esc(s || '（未设置）')}</option>`).join('')}</select>
+        <div class="field full"><label>Tên tác phẩm</label><input name="title" value="${esc(work?.title || '')}" placeholder="Ví dụ: Nam Uyên 200 Năm Công Nghiệp Hóa"></div>
+        <div class="field full"><label>Giới thiệu</label><textarea name="description" rows="4" placeholder="Tóm tắt cốt truyện, điểm nhấn chính...">${esc(work?.description || '')}</textarea></div>
+        <div class="field"><label>Số từ mục tiêu mỗi chương</label><input name="default_chapter_words" type="number" min="500" max="20000" step="100" value="${Number(work?.default_chapter_words) || 2000}" title="Chỉ là mốc tham khảo độ dài cho AI viết vừa nhịp, không ép viết kéo dài"></div>
+        <div class="field"><label>Tổng số chương dự kiến (0 = chưa chốt)</label><input name="total_chapters" type="number" min="0" max="5000" value="${Number(work?.total_chapters) || 0}" title="Dùng tham chiếu khi lập dàn ý toàn truyện"></div>
+        <div class="field"><label>Cấu trúc cốt truyện</label>
+          <select name="story_structure">${structOpts.map(([val, lbl]) => `<option value="${esc(val)}" ${(work?.story_structure || '') === val ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}</select>
         </div>
-        <div class="field"><label>叙事视角</label>
-          <select name="narrative_pov">${povOpts.map((s) => `<option value="${esc(s)}" ${(work?.narrative_pov || '') === s ? 'selected' : ''}>${esc(s || '（未设置）')}</option>`).join('')}</select>
+        <div class="field"><label>Ngôi kể / Góc nhìn</label>
+          <select name="narrative_pov">${povOpts.map(([val, lbl]) => `<option value="${esc(val)}" ${(work?.narrative_pov || '') === val ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}</select>
         </div>
-        <div class="field full"><label>正向风格要求（可选）</label><textarea name="style_positive" rows="3" placeholder="例如：白描克制、长镜头感、对话留白——会随写作红线一起进入 AI 写作上下文">${esc(work?.style_positive || '')}</textarea></div>
+        <div class="field full"><label>Yêu cầu văn phong mong muốn (tùy chọn)</label><textarea name="style_positive" rows="3" placeholder="Ví dụ: Giọng văn điềm đạm, giàu chi tiết vật chất lịch sử, thoại tự nhiên không kịch — sẽ đi cùng quy tắc viết vào ngữ cảnh AI">${esc(work?.style_positive || '')}</textarea></div>
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-work" data-id="${work?.id || ''}">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-work" data-id="${work?.id || ''}">Lưu</button>`
   });
 }
 
 function openVolumeModal(volume = null, workId = state.workId) {
   openModal({
-    title: volume ? '编辑卷' : '新建卷',
+    title: volume ? 'Sửa quyển' : 'Tạo quyển mới',
     body: `
       <div class="form-grid">
-        <div class="field full"><label>卷名</label><input name="title" value="${esc(volume?.title || '')}" placeholder="第一卷：启程"></div>
-        <div class="field full"><label>卷简介</label><textarea name="summary" rows="4">${esc(volume?.summary || '')}</textarea></div>
+        <div class="field full"><label>Tên quyển</label><input name="title" value="${esc(volume?.title || '')}" placeholder="Quyển 1: Khởi hành"></div>
+        <div class="field full"><label>Tóm tắt quyển</label><textarea name="summary" rows="4">${esc(volume?.summary || '')}</textarea></div>
         <input type="hidden" name="work_id" value="${workId}">
         <input type="hidden" name="position" value="${volume?.position ?? state.volumes.length}">
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-volume" data-id="${volume?.id || ''}">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-volume" data-id="${volume?.id || ''}">Lưu</button>`
   });
 }
 
 function openPlotlineModal(plotline = null) {
   openModal({
-    title: plotline ? '编辑剧情线' : '新建剧情线',
+    title: plotline ? 'Sửa tuyến truyện' : 'Tạo tuyến truyện mới',
     body: `
       <div class="form-grid">
-        <div class="field full"><label>名称</label><input name="title" value="${esc(plotline?.title || '')}" placeholder="例如：少年觉醒（无需输入“主线/支线”前缀）"></div>
-        <div class="field"><label>类型</label>
+        <div class="field full"><label>Tên tuyến truyện</label><input name="title" value="${esc(plotline?.title || '')}" placeholder="Ví dụ: Quật khởi Nam Uyên (không cần gõ tiền tố Chính/Phụ)"></div>
+        <div class="field"><label>Loại</label>
           <select name="kind">
-            <option value="main" ${plotline?.kind === 'main' ? 'selected' : ''}>主线</option>
-            <option value="side" ${plotline?.kind === 'side' ? 'selected' : ''}>支线</option>
+            <option value="main" ${plotline?.kind === 'main' ? 'selected' : ''}>Tuyến chính</option>
+            <option value="side" ${plotline?.kind === 'side' ? 'selected' : ''}>Tuyến phụ</option>
           </select>
         </div>
-        <div class="field"><label>排序</label><input name="position" type="number" value="${plotline?.position ?? state.plotlines.length}"></div>
-        <div class="field full"><label>简介</label><textarea name="summary" rows="4">${esc(plotline?.summary || '')}</textarea></div>
+        <div class="field"><label>Thứ tự</label><input name="position" type="number" value="${plotline?.position ?? state.plotlines.length}"></div>
+        <div class="field full"><label>Tóm tắt</label><textarea name="summary" rows="4">${esc(plotline?.summary || '')}</textarea></div>
         <input type="hidden" name="work_id" value="${state.workId}">
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-plotline" data-id="${plotline?.id || ''}">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-plotline" data-id="${plotline?.id || ''}">Lưu</button>`
   });
 }
 
@@ -9789,83 +11266,83 @@ function openChapterModal(chapter = null, defaults = {}) {
   const volumes = state.volumes;
   const plotlines = state.plotlines;
   openModal({
-    title: chapter ? '编辑章节/场景' : '新建章节/场景',
+    title: chapter ? 'Sửa chương / cảnh' : 'Tạo chương / cảnh mới',
     body: `
       <div class="form-grid">
-        <div class="field full"><label>标题</label><input name="title" value="${esc(chapter?.title || '')}" placeholder="章节/场景标题"></div>
-        <div class="field"><label>所属卷</label>
+        <div class="field full"><label>Tiêu đề</label><input name="title" value="${esc(chapter?.title || '')}" placeholder="Tên chương hoặc cảnh"></div>
+        <div class="field"><label>Thuộc quyển</label>
           <select name="volume_id">
-            <option value="">未分卷</option>
+            <option value="">Chưa phân quyển</option>
             ${volumes.map((v) => `<option value="${v.id}" ${String(chapter?.volume_id ?? defaults.volume_id ?? '') === String(v.id) ? 'selected' : ''}>${esc(v.title)}</option>`).join('')}
           </select>
         </div>
-        <div class="field"><label>剧情线</label>
+        <div class="field"><label>Tuyến truyện</label>
           <select name="plotline_id">
-            <option value="">不关联</option>
+            <option value="">Không gắn tuyến</option>
             ${plotlines.map((p) => `<option value="${p.id}" ${String(chapter?.plotline_id ?? defaults.plotline_id ?? '') === String(p.id) ? 'selected' : ''}>${esc(plotlineDisplayTitle(p))}</option>`).join('')}
           </select>
         </div>
-        <div class="field full"><label>大纲摘要</label><textarea name="summary" rows="4">${esc(chapter?.summary || '')}</textarea></div>
+        <div class="field full"><label>Tóm tắt dàn ý</label><textarea name="summary" rows="4">${esc(chapter?.summary || '')}</textarea></div>
         <input type="hidden" name="work_id" value="${state.workId}">
         <input type="hidden" name="position" value="${chapter?.position ?? state.chapters.length}">
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-chapter" data-id="${chapter?.id || ''}">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-chapter" data-id="${chapter?.id || ''}">Lưu</button>`
   });
 }
 
-function openCategoryModal() {
+function openCategoryModal(category = null) {
   openModal({
-    title: '新建分类',
+    title: category ? 'Sửa nhóm danh mục' : 'Tạo nhóm danh mục mới',
     body: `
       <div class="form-grid">
-        <div class="field"><label>分类名</label><input name="name" placeholder="例如：能力体系"></div>
-        <div class="field"><label>颜色</label><input name="color" type="color" value="#6366f1"></div>
+        <div class="field"><label>Tên nhóm</label><input name="name" value="${esc(category?.name || '')}" placeholder="Ví dụ: Hệ thống sức mạnh / Địa danh"></div>
+        <div class="field"><label>Màu đánh dấu</label><input name="color" type="color" value="${esc(category?.color || '#6366f1')}"></div>
         <input type="hidden" name="work_id" value="${state.workId}">
-        <input type="hidden" name="position" value="${state.categories.length}">
+        <input type="hidden" name="position" value="${category?.position ?? state.categories.length}">
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-category">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-category" data-id="${category?.id || ''}">Lưu</button>`
   });
 }
 
 function openTermModal(term = null) {
   openModal({
-    title: term ? '编辑词条' : '新建词条',
+    title: term ? 'Sửa mục từ điển' : 'Tạo mục từ điển mới',
     body: `
       <div class="form-grid">
-        <div class="field"><label>词条名</label><input name="title" value="${esc(term?.title || '')}" placeholder="例如：天赋"></div>
-        <div class="field"><label>分类</label>
+        <div class="field"><label>Tên mục</label><input name="title" value="${esc(term?.title || '')}" placeholder="Ví dụ: Thiết giáp hạm Nam Uyên"></div>
+        <div class="field"><label>Nhóm danh mục</label>
           <select name="category_id">
-            <option value="">未分类</option>
+            <option value="">Chưa phân nhóm</option>
             ${state.categories.map((c) => `<option value="${c.id}" ${term?.category_id === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
           </select>
         </div>
-        <div class="field full"><label>标签（逗号分隔）</label><input name="tags" value="${esc(term?.tags || '')}" placeholder="力量, 设定, 天赋"></div>
-        <div class="field full"><label>详细介绍</label><textarea name="content" rows="12">${esc(term?.content || '')}</textarea></div>
+        <div class="field full"><label>Thẻ từ khóa (cách nhau dấu phẩy)</label><input name="tags" value="${esc(term?.tags || '')}" placeholder="quân sự, công nghiệp, lịch sử"></div>
+        <div class="field full"><label>Mô tả chi tiết</label><textarea name="content" rows="12">${esc(term?.content || '')}</textarea></div>
         <input type="hidden" name="work_id" value="${state.workId}">
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-term" data-id="${term?.id || ''}">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-term" data-id="${term?.id || ''}">Lưu</button>`
   });
 }
 
 function openCharacterModal(character = null) {
   openModal({
-    title: character ? '编辑角色档案' : '新建角色',
+    title: character ? 'Sửa hồ sơ nhân vật & Khối AI' : 'Tạo nhân vật mới',
     body: `
       <div class="form-grid">
-        <div class="field"><label>姓名</label><input name="name" value="${esc(character?.name || '')}" placeholder="角色名"></div>
-        <div class="field"><label>头像颜色</label><input name="avatar_color" type="color" value="${esc(character?.avatar_color || '#8b5cf6')}"></div>
-        <div class="field full"><label>身份</label><input name="identity" value="${esc(character?.identity || '')}" placeholder="身份/职业/地位"></div>
-        <div class="field full"><label>外貌</label><textarea name="appearance" rows="3">${esc(character?.appearance || '')}</textarea></div>
-        <div class="field full"><label>性格</label><textarea name="personality" rows="4">${esc(character?.personality || '')}</textarea></div>
-        <div class="field full"><label>背景</label><textarea name="background" rows="5">${esc(character?.background || '')}</textarea></div>
-        <div class="field full"><label>当前状态</label><textarea name="status" rows="2">${esc(character?.status || '')}</textarea></div>
-        <div class="field full"><label>标签（逗号分隔）</label><input name="tags" value="${esc(character?.tags || '')}" placeholder="主角, 天才"></div>
-        <div class="field full"><label>别名/称呼（逗号分隔，用于上下文命中）</label><input name="aliases" value="${esc(character?.aliases || '')}" placeholder="例如：云仔、李队"><div class="muted mt-4" style="font-size:12px">留空 = 正文里只认主名。填了简称/绰号，改稿或续写时用简称提到他也能被认出（别名参与出场判定与一致性核对）。</div></div>
-        <div class="field full"><label>对话示例 mes_example</label><textarea name="mes_example" rows="3">${esc(character?.mes_example || '')}</textarea></div>
-        <div class="field full"><label>系统提示 / 全局指令</label><textarea name="system_prompt" rows="3">${esc(character?.system_prompt || '')}</textarea></div>
+        <div class="field"><label>Tên nhân vật</label><input name="name" value="${esc(character?.name || '')}" placeholder="Họ tên chính thức"></div>
+        <div class="field"><label>Màu ảnh đại diện</label><input name="avatar_color" type="color" value="${esc(character?.avatar_color || '#8b5cf6')}"></div>
+        <div class="field full"><label>Thân phận / Vai trò</label><input name="identity" value="${esc(character?.identity || '')}" placeholder="Nghề nghiệp, chức vụ, địa vị"></div>
+        <div class="field full"><label>Ngoại hình</label><textarea name="appearance" rows="3">${esc(character?.appearance || '')}</textarea></div>
+        <div class="field full"><label>Tính cách</label><textarea name="personality" rows="4">${esc(character?.personality || '')}</textarea></div>
+        <div class="field full"><label>Lai lịch / Xuất thân</label><textarea name="background" rows="5">${esc(character?.background || '')}</textarea></div>
+        <div class="field full"><label>Trạng thái hiện tại</label><textarea name="status" rows="2">${esc(character?.status || '')}</textarea></div>
+        <div class="field full"><label>Thẻ phân nhóm (cách nhau dấu phẩy)</label><input name="tags" value="${esc(character?.tags || '')}" placeholder="Nhân vật chính, Hoàng tộc, Quân đội"></div>
+        <div class="field full"><label>Bí danh / Tên gọi khác (dùng để AI nhận diện xuất hiện trong chương)</label><input name="aliases" value="${esc(character?.aliases || '')}" placeholder="Ví dụ: Điện hạ, Đô đốc, A Nam"><div class="muted mt-4" style="font-size:12px">Để trống = chỉ nhận diện theo tên chính. Điền biệt danh giúp AI vẫn nhận ra nhân vật khi sửa hoặc viết tiếp bằng tên gọi tắt.</div></div>
+        <div class="field full"><label>Câu thoại mẫu (mes_example)</label><textarea name="mes_example" rows="3">${esc(character?.mes_example || '')}</textarea></div>
+        <div class="field full"><label>Lời nhắc hệ thống (system_prompt)</label><textarea name="system_prompt" rows="3">${esc(character?.system_prompt || '')}</textarea></div>
         <input type="hidden" name="work_id" value="${state.workId}">
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-character" data-id="${character?.id || ''}">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-character" data-id="${character?.id || ''}">Lưu hồ sơ</button>`
   });
 }
 
@@ -9887,11 +11364,11 @@ async function openCharStatusEvents(characterId) {
       return String(e.summary || '').includes(character.name);
     }).slice(0, 12);
   } catch (e) {
-    toast('加载失败：' + e.message, 'error');
+    toast('Tải thất bại: ' + e.message, 'error');
     return;
   }
   openModal({
-    title: `状态事件 · ${character.name}`,
+    title: `Sự kiện trạng thái · ${character.name}`,
     large: true,
     body: rows.length ? `<div>${rows.map((e) => `
       <div class="row tree-item">
@@ -9899,31 +11376,33 @@ async function openCharStatusEvents(characterId) {
           <div>[${esc(e.kind)}] ${esc(e.summary)}</div>
           <div class="muted" style="font-size:11px">${esc(e.created_at || '')}</div>
         </div>
-        <button class="btn small" data-action="char-status-sync" data-char="${character.id}" data-event="${e.id}">同步为当前状态</button>
+        <button class="btn small" data-action="char-status-sync" data-char="${character.id}" data-event="${e.id}">Đồng bộ làm trạng thái hiện tại</button>
       </div>`).join('')}</div>`
-      : '<div class="muted">该角色暂时没有相关事件记录。成文后让 AI 用 novel_event_add(kind="character") 记录状态变化，再回来一键同步。</div>',
-    footer: '<button class="btn secondary" data-close-modal>关闭</button>'
+      : '<div class="muted">Nhân vật này chưa có sự kiện nào trong Sổ sự kiện. Sau khi viết chương, AI ghi sự kiện qua novel_event_add(kind="character") sẽ hiện ở đây để đồng bộ nhanh.</div>',
+    footer: '<button class="btn secondary" data-close-modal>Đóng</button>'
   });
 }
 
-function openRelationModal(characterId) {
-  const others = state.characters.filter((c) => c.id !== characterId);
+function openRelationModal(characterId, existing = null) {
+  const fromId = existing ? Number(existing.from_character_id) : Number(characterId);
+  const toId = existing ? Number(existing.to_character_id) : null;
+  const others = state.characters.filter((c) => c.id !== fromId);
   openModal({
-    title: '添加人物关系',
+    title: existing ? 'Sửa quan hệ nhân vật' : 'Thêm quan hệ nhân vật',
     body: `
       <div class="form-grid">
-        <div class="field"><label>当前角色</label><input value="${esc(state.characters.find((c) => c.id === characterId)?.name || '')}" disabled></div>
-        <div class="field"><label>关联角色</label>
+        <div class="field"><label>Nhân vật gốc (từ)</label><input value="${esc(state.characters.find((c) => c.id === fromId)?.name || '')}" disabled></div>
+        <div class="field"><label>Nhân vật liên quan (đến)</label>
           <select name="to_character_id">
-            ${others.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('') || '<option value="">无其他角色</option>'}
+            ${others.map((c) => `<option value="${c.id}" ${c.id === toId ? 'selected' : ''}>${esc(c.name)}</option>`).join('') || '<option value="">Chưa có nhân vật khác</option>'}
           </select>
         </div>
-        <div class="field full"><label>关系</label><input name="relation" placeholder="例如：师徒 / 宿敌 / 恋人"></div>
-        <div class="field full"><label>描述</label><textarea name="description" rows="3"></textarea></div>
+        <div class="field full"><label>Mối quan hệ</label><input name="relation" value="${esc(existing?.relation || '')}" placeholder="Ví dụ: Sư đồ / Đối thủ / Đồng minh"></div>
+        <div class="field full"><label>Mô tả chi tiết</label><textarea name="description" rows="3">${esc(existing?.description || '')}</textarea></div>
         <input type="hidden" name="work_id" value="${state.workId}">
-        <input type="hidden" name="from_character_id" value="${characterId}">
+        <input type="hidden" name="from_character_id" value="${fromId}">
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-relation">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-relation" data-id="${existing ? existing.id : ''}">Lưu</button>`
   });
 }
 
@@ -9931,16 +11410,16 @@ function openPlotlineCharModal(characterId, plotlineId) {
   const existing = state.plotlineCharacters.find((p) => p.character_id === characterId && p.plotline_id === plotlineId);
   const plotline = state.plotlines.find((p) => p.id === plotlineId);
   openModal({
-    title: `剧情线状态 · ${plotline?.title || ''}`,
+    title: `Trạng thái theo tuyến · ${plotline ? plotlineDisplayTitle(plotline) : ''}`,
     body: `
       <div class="form-grid">
-        <div class="field full"><label>状态</label><input name="status" value="${esc(existing?.status || '')}" placeholder="例如：初入宗门、实力觉醒期"></div>
-        <div class="field full"><label>备注</label><textarea name="notes" rows="4">${esc(existing?.notes || '')}</textarea></div>
+        <div class="field full"><label>Trạng thái trên tuyến này</label><input name="status" value="${esc(existing?.status || '')}" placeholder="Ví dụ: Mới nhập ngũ, đang ẩn thân điều tra"></div>
+        <div class="field full"><label>Ghi chú</label><textarea name="notes" rows="4">${esc(existing?.notes || '')}</textarea></div>
         <input type="hidden" name="work_id" value="${state.workId}">
         <input type="hidden" name="plotline_id" value="${plotlineId}">
         <input type="hidden" name="character_id" value="${characterId}">
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="save-plotline-char" data-id="${existing?.id || ''}">保存</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-plotline-char" data-id="${existing?.id || ''}">Lưu</button>`
   });
 }
 
@@ -9959,15 +11438,11 @@ const KNOWN_AI_MODELS = [
 ];
 
 function modelSelectHtml(currentModel) {
-  const cur = String(currentModel || '').trim().toLowerCase();
-  const hasCustom = cur && !KNOWN_AI_MODELS.some(([v]) => v === cur);
+  const cur = String(currentModel || '').trim();
   const options = KNOWN_AI_MODELS
-    .map(([v, label]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${label}</option>`)
+    .map(([v, label]) => `<option value="${esc(v)}">${esc(label)}</option>`)
     .join('');
-  const custom = hasCustom
-    ? `<option value="${esc(currentModel)}" selected>${esc(currentModel)}（当前使用 · 自定义）</option>`
-    : '';
-  return `<select name="model">${custom}${options}</select>`;
+  return `<input name="model" list="known-ai-models" value="${esc(cur || DEFAULT_AI_MODEL)}" placeholder="${esc(DEFAULT_AI_MODEL)}"><datalist id="known-ai-models">${options}</datalist>`;
 }
 
 function openApiConfigModal(config = null) {
@@ -10938,7 +12413,8 @@ function buildAIWritingBlueprintPrompt(initial, history, targetWords, auto = fal
   "hook": "下一章钩子（收尾悬念）",
   "references": "本章确实必须回扣的既有设定/伏笔（最多 1～2 条；没有就留空字符串）。这不是呼应清单：不要罗列所有还能再出现的意象、数字或口头禅"
 }
-- ${auto ? '直接输出【蓝图】。' : '每轮最多只能问一个问题。'}`);
+- ${auto ? '直接输出【蓝图】。' : '每轮最多只能问一个问题。'}
+- 若当前作品设定与大纲为越南语，【提问】的问题文本与【蓝图】JSON 字段值请全程使用自然流畅的越南语，不要夹杂中文（仅保留开头的【提问】或【蓝图】标记）。`);
   lines.push(``);
   lines.push(`蓝图容量要求：本章目标字数 ${targetWords} 字（只作区间参考，不设配额）。只覆盖“一章”的容量，不要规划成多章内容。`);
   // 场面数量/篇幅等偏好来自统一写作策略源（ai/writing/policy.mjs），不再硬编码在提示词里。
@@ -11511,7 +12987,7 @@ function parseAIWritingOutput(raw) {
 }
 
 // F-24：弹窗询问 AI 的一次追问（写作/生成共用的单函数，title/placeholder 参数化）。
-function askAIQuestion(question, title = 'AI · 需要向你确认', placeholder = '直接回答 AI 的问题，它会继续追问，直到理解你的需求') {
+function askAIQuestion(question, title = 'AI · Cần bạn xác nhận', placeholder = 'Trả lời trực tiếp câu hỏi của AI; AI sẽ hỏi tiếp nếu cần cho tới khi hiểu rõ yêu cầu của bạn') {
   return new Promise((resolve) => {
     state.pendingAIQuestion = resolve;
     openModal({
@@ -11519,13 +12995,13 @@ function askAIQuestion(question, title = 'AI · 需要向你确认', placeholder
       body: `
         <div class="ai-writing-question">${esc(question).replace(/\n/g, '<br>')}</div>
         <div class="field mt-12">
-          <label>你的回答</label>
+          <label>Câu trả lời của bạn</label>
           <textarea id="ai-writing-answer" rows="3" placeholder="${esc(placeholder)}"></textarea>
         </div>`,
       footer: `
-        <button class="btn secondary" data-close-modal>取消</button>
-        <button class="btn secondary" data-action="ai-writing-skip">跳过提问直接生成</button>
-        <button class="btn" data-action="ai-writing-answer">提交回答</button>`,
+        <button class="btn secondary" data-close-modal>Hủy</button>
+        <button class="btn secondary" data-action="ai-writing-skip">Bỏ qua câu hỏi, tạo thẳng</button>
+        <button class="btn" data-action="ai-writing-answer">Gửi câu trả lời</button>`,
       // ⚠️ 点遮罩不关（2026-10-04 作者报障）：提问窗口里正等着他回答，鼠标一滑点到窗口外面就会
       // 被当成"取消"——整次写作随即中断（pending 被 resolve 成 null），而他什么都没表达。
       // 这类框的关闭必须走明确动作：右上角 ✕、或「取消」按钮。
@@ -11835,23 +13311,23 @@ function showAIWritingResult(article, scan, proposals, targetWords, jobId, meta 
     // 新一轮结果 = 新一次勾选：清掉上一轮可能的暂存，避免"上一轮勾的提案"被本轮采纳。
     state.pendingProposalSelection = null;
     openModal({
-      title: 'AI 写作结果',
+      title: 'Kết quả AI Viết',
       body: `
-        <div class="ai-candidate-banner"><span class="chip">Candidate · 待确认</span><span class="muted">这份内容只是一版候选草稿，不会自动写入正文或故事状态。</span></div>
+        <div class="ai-candidate-banner"><span class="chip">Bản nháp · Chờ xác nhận</span><span class="muted">Nội dung này chỉ là bản nháp ứng viên, chưa tự ghi đè chương hay trạng thái truyện.</span></div>
         <div class="ai-apply-preview">${esc(article).replace(/\n/g, '<br>')}</div>
         ${articleLengthHint(article, targetWords, meta.lengthStatus)}
         ${deferredNoteHtml(meta.deferred)}
         ${redlineScanSummaryHtml(scan)}
         <div id="continuity-guard-slot"></div>
         ${proposalsSummaryHtml(proposals)}
-        <div class="muted mt-8">请选择如何应用到正文：</div>`,
+        <div class="muted mt-8">Chọn cách áp dụng vào nội dung chương:</div>`,
       footer: `
-        <button class="btn secondary" data-close-modal>取消</button>
-        <button class="btn secondary" data-action="ai-writing-review">🔍 先审稿再应用</button>
-        <button class="btn secondary" data-action="ai-writing-regenerate">重新生成</button>
-        <button class="btn secondary" data-action="ai-writing-replace">替换当前正文/选中</button>
-        <button class="btn secondary" data-action="ai-writing-append">追加到文末</button>
-        <button class="btn" data-action="ai-writing-insert">插入光标处</button>`,
+        <button class="btn secondary" data-close-modal>Hủy</button>
+        <button class="btn secondary" data-action="ai-writing-review">🔍 Soát lỗi trước rồi áp dụng</button>
+        <button class="btn secondary" data-action="ai-writing-regenerate">Tạo lại</button>
+        <button class="btn secondary" data-action="ai-writing-replace">Thay nội dung hiện tại / phần chọn</button>
+        <button class="btn secondary" data-action="ai-writing-append">Chèn vào cuối chương</button>
+        <button class="btn" data-action="ai-writing-insert">Chèn tại vị trí con trỏ</button>`,
       large: true
     });
     // 确定性连续性预检：正文还没落盘，所以把草稿文本传过去让服务端装配判据。
@@ -17271,17 +18747,17 @@ function askToolbarAIWriteRequirement() {
   return new Promise((resolve) => {
     state.pendingToolbarAIWrite = resolve;
     openModal({
-      title: '✍️ AI 写作 · 写点什么？',
+      title: '✍️ AI Viết · Viết nội dung gì?',
       body: `
-        <div class="muted">AI 会结合当前章节与设定先向你提问澄清，确认需求后开始生成（此过程会消耗 AI 调用额度）。</div>
+        <div class="muted">AI sẽ kết hợp chương hiện tại và thiết lập thế giới để hỏi làm rõ trước, sau khi bạn xác nhận sẽ bắt đầu viết (tiêu tốn hạn mức gọi AI).</div>
         <div class="field mt-12">
-          <label>你的写作需求（可留空，AI 会先提问了解）</label>
-          <textarea id="toolbar-ai-write-req" rows="4" placeholder="例如：续写本章，主角发现电台接到一通来自 14 年前的电话…（未指定长度时按作品配置的每章目标字数成文）"></textarea>
+          <label>Yêu cầu viết của bạn (có thể để trống, AI sẽ hỏi trước để làm rõ)</label>
+          <textarea id="toolbar-ai-write-req" rows="4" placeholder="Ví dụ: Viết tiếp chương này, tập trung cảnh thử nghiệm công thức tách muối tinh khiết dưới trời sương… (nếu không ghi độ dài sẽ viết theo mục tiêu chữ của tác phẩm)"></textarea>
         </div>`,
       footer: `
-        <button class="btn secondary" data-close-modal>取消</button>
-        <button class="btn secondary" data-action="toolbar-ai-write-direct">直接开始</button>
-        <button class="btn" data-action="toolbar-ai-write-confirm">✨ 开始生成</button>`
+        <button class="btn secondary" data-close-modal>Hủy</button>
+        <button class="btn secondary" data-action="toolbar-ai-write-direct">Bắt đầu ngay</button>
+        <button class="btn" data-action="toolbar-ai-write-confirm">✨ Bắt đầu tạo</button>`
     });
     const input = $('#toolbar-ai-write-req');
     if (input) input.focus();
@@ -17377,26 +18853,24 @@ function showBlueprintConfirm(blueprint) {
     state.pendingBlueprint = resolve;
     const b = blueprint || {};
     openModal({
-      title: '📐 章节蓝图 · 请确认或修改',
+      title: '📐 Dàn ý chương · Kiểm tra & chỉnh sửa',
       body: `
-        <div class="muted mb-8">AI 根据本章需求生成了蓝图，写作将严格围绕它展开；可修改后再「按此蓝图成文」，蓝图会保存到章节并参与后续上下文与一致性核对。${helpDot('blueprint')}</div>
-        <div id="bp-empty-hint" class="redline-scan warn" hidden>⬆ 六个字段不能全为空：请至少填写一项，或改用「跳过蓝图直接成文」。</div>
+        <div class="muted mb-8">AI đã lập dàn ý theo yêu cầu của chương này. Bạn có thể chỉnh sửa trước khi bấm «Viết theo dàn ý này»; dàn ý sẽ được lưu lại cùng chương để đối chiếu nhất quán về sau.${helpDot('blueprint')}</div>
+        <div id="bp-empty-hint" class="redline-scan warn" hidden>⬆ Không được để trống toàn bộ 6 trường: hãy điền ít nhất một mục, hoặc bấm «Bỏ qua dàn ý, viết thẳng».</div>
         <div class="form-grid">
-          <div class="field full"><label>场景目标</label><input id="bp-scene-goal" value="${esc(b.scene_goal || '')}" placeholder="本场景要达成什么"></div>
-          <div class="field full"><label>情节点（每行一条，3-8 条）</label><textarea id="bp-plot-points" rows="5">${esc(b.plot_points || '')}</textarea></div>
-          <div class="field full"><label>冲突与转折</label><textarea id="bp-conflicts" rows="3">${esc(b.conflicts || '')}</textarea></div>
-          <div class="field full"><label>出场角色状态变化</label><textarea id="bp-char-changes" rows="3">${esc(b.character_changes || '')}</textarea></div>
-          <div class="field full"><label>下一章钩子</label><textarea id="bp-hook" rows="2">${esc(b.hook || '')}</textarea></div>
-          <div class="field full"><label>参考设定（需要回扣的设定/伏笔）</label><textarea id="bp-references" rows="2">${esc(b.references || '')}</textarea></div>
-          <div class="field"><label>目标字数</label><input id="bp-target-words" type="number" min="500" max="20000" step="100" value="${Number(b.target_words) || resolveTargetWords()}"></div>
+          <div class="field full"><label>Mục tiêu cảnh / chương</label><input id="bp-scene-goal" value="${esc(b.scene_goal || '')}" placeholder="Cảnh này cần đạt mục tiêu cốt truyện gì"></div>
+          <div class="field full"><label>Các nút thắt chính (mỗi dòng 1 ý, 3–8 ý)</label><textarea id="bp-plot-points" rows="5">${esc(b.plot_points || '')}</textarea></div>
+          <div class="field full"><label>Xung đột & bước ngoặt</label><textarea id="bp-conflicts" rows="3">${esc(b.conflicts || '')}</textarea></div>
+          <div class="field full"><label>Biến chuyển trạng thái nhân vật</label><textarea id="bp-char-changes" rows="3">${esc(b.character_changes || '')}</textarea></div>
+          <div class="field full"><label>Móc nối chương sau</label><textarea id="bp-hook" rows="2">${esc(b.hook || '')}</textarea></div>
+          <div class="field full"><label>Thiết lập / cài cắm tham chiếu</label><textarea id="bp-references" rows="2">${esc(b.references || '')}</textarea></div>
+          <div class="field"><label>Số từ mục tiêu</label><input id="bp-target-words" type="number" min="500" max="20000" step="100" value="${Number(b.target_words) || resolveTargetWords()}"></div>
         </div>`,
       footer: `
-        <button class="btn secondary" data-close-modal>取消</button>
-        <button class="btn secondary" data-action="blueprint-skip-prose">跳过蓝图直接成文</button>
-        <button class="btn" data-action="blueprint-confirm">按此蓝图成文</button>`,
+        <button class="btn secondary" data-close-modal>Hủy</button>
+        <button class="btn secondary" data-action="blueprint-skip-prose">Bỏ qua dàn ý, viết thẳng</button>
+        <button class="btn" data-action="blueprint-confirm">Viết theo dàn ý này</button>`,
       large: true,
-      // 点遮罩不关（2026-10-04 作者报障同一类）：这是一个要填/要改的表单，而且"关掉"等于
-      // 放弃这次写作。误触遮罩不该等同于"我不写了"——要么改完点「按此蓝图成文」，要么明确点「取消」。
       protectedBackdrop: true
     });
   });
@@ -17976,7 +19450,7 @@ async function performToolbarAIWrite(requirement, opts = {}) {
         // 「AI 写作：已完成，结果待应用 · 产出 144 字符」+「取回结果并应用」，
         // 点下去取回的是一句问句（2026-10-04 作者截图报障："任务完成但是没显示？"）。
         if (jobMeta && jobMeta.job_id) markJobApplied(jobMeta.job_id);
-        const answer = await askAIQuestion(parsed.question, 'AI 写作 · 需要向你确认');
+        const answer = await askAIQuestion(parsed.question, 'AI Viết · Cần bạn xác nhận');
         if (answer === null) return;
         if (answer.type === 'skip') {
           history.push({ role: 'user', content: '请不要再提问，直接给出章节蓝图。' });
@@ -18494,69 +19968,69 @@ async function runAIOutline() {
 
 const GEN_KEYS = {
   plotline: {
-    label: '剧情线',
+    label: 'Tuyến truyện',
     keys: [
-      { key: 'title', als: ['名称', '剧情线名称'], label: '名称' },
-      { key: 'kind', als: ['类型'], label: '类型（主线/支线）' },
-      { key: 'summary', als: ['简介', '剧情简介'], label: '简介' }
+      { key: 'title', als: ['Tên tuyến', 'Tên', '名称', '剧情线名称'], label: 'Tên tuyến' },
+      { key: 'kind', als: ['Loại', '类型'], label: 'Loại (Chính/Phụ)' },
+      { key: 'summary', als: ['Tóm tắt', 'Giới thiệu', '简介', '剧情简介'], label: 'Tóm tắt' }
     ],
     rules: '类型只填“主线”或“支线”。若为“完整规划多条线”请一次生成 1-4 条（主线 + 支线）。'
   },
   volume: {
-    label: '卷',
+    label: 'Quyển',
     keys: [
-      { key: 'title', als: ['卷名', '名称'], label: '卷名' },
-      { key: 'summary', als: ['卷简介', '简介'], label: '卷简介' }
+      { key: 'title', als: ['Tên quyển', 'Tên', '卷名', '名称'], label: 'Tên quyển' },
+      { key: 'summary', als: ['Tóm tắt quyển', 'Tóm tắt', '卷简介', '简介'], label: 'Tóm tắt quyển' }
     ],
     rules: ''
   },
   chapter: {
-    label: '章节/场景',
+    label: 'Chương / Cảnh',
     keys: [
-      { key: 'title', als: ['章节标题', '标题', '名称'], label: '标题' },
-      { key: 'summary', als: ['大纲摘要', '摘要'], label: '摘要' }
+      { key: 'title', als: ['Tiêu đề chương', 'Tiêu đề', 'Tên', '章节标题', '标题', '名称'], label: 'Tiêu đề' },
+      { key: 'summary', als: ['Tóm tắt dàn ý', 'Tóm tắt', '大纲摘要', '摘要'], label: 'Tóm tắt' }
     ],
     rules: '只生成标题与大纲摘要（细纲），不要生成正文。'
   },
   term: {
-    label: '设定词条',
+    label: 'Mục thiết lập',
     keys: [
-      { key: 'title', als: ['词条名', '名称'], label: '词条名' },
-      { key: 'category', als: ['分类', '建议分类'], label: '分类' },
-      { key: 'tags', als: ['标签'], label: '标签（逗号分隔）' },
-      { key: 'content', als: ['详细介绍', '内容'], label: '详细介绍' }
+      { key: 'title', als: ['Tên mục', 'Tên', '词条名', '名称'], label: 'Tên mục' },
+      { key: 'category', als: ['Nhóm', 'Phân loại', '分类', '建议分类'], label: 'Phân loại' },
+      { key: 'tags', als: ['Thẻ', 'Tags', '标签'], label: 'Thẻ (cách bởi dấu phẩy)' },
+      { key: 'content', als: ['Chi tiết', 'Nội dung', '详细介绍', '内容'], label: 'Chi tiết' }
     ],
     rules: '内容要具体、可被正文直接引用；分类尽量使用现有分类名，若必须新分类再给新分类名。'
   },
   character: {
-    label: '角色',
+    label: 'Nhân vật',
     keys: [
-      { key: 'name', als: ['姓名', '名称'], label: '姓名' },
-      { key: 'identity', als: ['身份'], label: '身份' },
-      { key: 'appearance', als: ['外貌'], label: '外貌' },
-      { key: 'personality', als: ['性格'], label: '性格' },
-      { key: 'background', als: ['背景'], label: '背景' },
-      { key: 'status', als: ['当前状态', '状态'], label: '当前状态' },
-      { key: 'tags', als: ['标签'], label: '标签（逗号分隔）' },
-      { key: 'mes_example', als: ['对话示例'], label: '对话示例' },
-      { key: 'system_prompt', als: ['系统提示'], label: '系统提示' }
+      { key: 'name', als: ['Họ tên', 'Tên', '姓名', '名称'], label: 'Họ tên' },
+      { key: 'identity', als: ['Thân phận', 'Vai trò', '身份'], label: 'Thân phận' },
+      { key: 'appearance', als: ['Ngoại hình', '外貌'], label: 'Ngoại hình' },
+      { key: 'personality', als: ['Tính cách', '性格'], label: 'Tính cách' },
+      { key: 'background', als: ['Bối cảnh', 'Lai lịch', '背景'], label: 'Bối cảnh' },
+      { key: 'status', als: ['Trạng thái hiện tại', 'Trạng thái', '当前状态', '状态'], label: 'Trạng thái hiện tại' },
+      { key: 'tags', als: ['Thẻ', 'Tags', '标签'], label: 'Thẻ (cách bởi dấu phẩy)' },
+      { key: 'mes_example', als: ['Thoại mẫu', 'Ví dụ hội thoại', '对话示例'], label: 'Thoại mẫu' },
+      { key: 'system_prompt', als: ['Lời nhắc hệ thống', 'System prompt', '系统提示'], label: 'Lời nhắc hệ thống' }
     ],
     rules: '完整角色卡一次生成：姓名/身份/外貌/性格/背景/当前状态/标签/对话示例(mes_example，示范该角色说话口吻)/系统提示(system_prompt，角色专属全局指令)。'
   },
   relation: {
-    label: '人物关系',
+    label: 'Quan hệ nhân vật',
     keys: [
-      { key: 'to_character', als: ['关联角色', '对方角色'], label: '关联角色姓名' },
-      { key: 'relation', als: ['关系'], label: '关系' },
-      { key: 'description', als: ['描述'], label: '描述' }
+      { key: 'to_character', als: ['Nhân vật liên quan', 'Đối phương', '关联角色', '对方角色'], label: 'Tên nhân vật liên quan' },
+      { key: 'relation', als: ['Quan hệ', '关系'], label: 'Quan hệ' },
+      { key: 'description', als: ['Mô tả', '描述'], label: 'Mô tả' }
     ],
     rules: '关联角色必须是当前作品里已存在的角色姓名；关系如：师徒/宿敌/恋人/君臣。'
   },
   pstate: {
-    label: '剧情线级角色状态',
+    label: 'Trạng thái nhân vật theo tuyến',
     keys: [
-      { key: 'status', als: ['状态'], label: '状态' },
-      { key: 'notes', als: ['备注', '说明'], label: '备注' }
+      { key: 'status', als: ['Trạng thái', '状态'], label: 'Trạng thái' },
+      { key: 'notes', als: ['Ghi chú', '备注', '说明'], label: 'Ghi chú' }
     ],
     rules: ''
   }
@@ -18777,13 +20251,13 @@ async function runGenAskLoop({ system, initial }) {
         work_id: state.workId,
         chapter_id: state.currentChapterId || undefined,
         mode: 'settings'
-      }, '小说设定 AI 生成 · 正在分析作品与需求…');
+      }, 'AI Thiết lập · Đang phân tích tác phẩm & nhu cầu…');
       output = data.output || '';
     }
     const parsed = parseAIWritingOutput(output);
     if (parsed.finalText) return parsed.finalText;
     if (parsed.question) {
-      const answer = await askAIQuestion(parsed.question, 'AI 生成 · 需要向你确认');
+      const answer = await askAIQuestion(parsed.question, 'AI tạo dữ liệu · Cần bạn xác nhận');
       if (answer === null) return null;
       if (answer.type === 'skip') {
         history.push({ role: 'user', content: '请不要再提问，直接给出最终结果。' });
@@ -18793,9 +20267,9 @@ async function runGenAskLoop({ system, initial }) {
       history.push({ role: 'user', content: answer.value || '（未填写）' });
       continue;
     }
-    throw new Error('AI 返回内容无法识别，请重试');
+    throw new Error('Không nhận diện được định dạng phản hồi từ AI, vui lòng thử lại');
   }
-  throw new Error('对话轮次过多，已停止');
+  throw new Error('Số vòng hỏi đáp quá nhiều, đã dừng');
 }
 
 function genSplitItems(text) {
@@ -18851,17 +20325,17 @@ function showGenResultModal(title, text, items) {
     genResultItems = items || [];
     const multi = items && items.length > 1;
     const body = multi
-      ? `<div class="muted mb-8">AI 生成了 ${items.length} 项，勾选要导入的：</div>
+      ? `<div class="muted mb-8">AI đã tạo ${items.length} mục, tích chọn các mục muốn lưu vào kho:</div>
          ${items.map((it, i) => `<label class="gen-item-row"><input type="checkbox" class="gen-item-cb" data-i="${i}" checked><span class="grow gen-item-text">${esc(genItemPreview(it))}</span></label>`).join('')}`
       : `<div class="ai-apply-preview">${esc(text).replace(/\n/g, '<br>')}</div>
-         ${items && items.length === 1 ? `<div class="muted mt-8">将按上面的字段回填（可稍后再编辑）。</div>` : ''}`;
+         ${items && items.length === 1 ? `<div class="muted mt-8">Sẽ điền vào các trường bên trên (có thể sửa lại sau).</div>` : ''}`;
     openModal({
-      title: `✨ AI 生成结果 · ${title}`,
+      title: `✨ Kết quả AI tạo · ${title}`,
       body,
       footer: `
-        <button class="btn secondary" data-close-modal>取消</button>
-        <button class="btn secondary" data-action="gen-regen">重新生成</button>
-        <button class="btn" data-action="gen-apply">${multi ? '导入勾选项' : '确认使用'}</button>`,
+        <button class="btn secondary" data-close-modal>Hủy</button>
+        <button class="btn secondary" data-action="gen-regen">Tạo lại</button>
+        <button class="btn" data-action="gen-apply">${multi ? 'Lưu các mục đã chọn' : 'Xác nhận dùng'}</button>`,
       large: true
     });
   });
@@ -18872,13 +20346,13 @@ function genItemPreview(it) {
   const rows = [];
   Object.entries(it).forEach(([k, v]) => {
     if (Array.isArray(v)) {
-      if (v.length) rows.push(`${k}：共 ${v.length} 项`);
+      if (v.length) rows.push(`${k}: ${v.length} mục`);
       return;
     }
     const s = String(v || '').trim();
-    if (s) rows.push(`${k}：${s.length > 120 ? s.slice(0, 120) + '…' : s}`);
+    if (s) rows.push(`${k}: ${s.length > 120 ? s.slice(0, 120) + '…' : s}`);
   });
-  return rows.join('\n') || '（空项）';
+  return rows.join('\n') || '(Mục trống)';
 }
 
 // 统一“需求输入 → 先问答 → 结果(勾选/确认) → 回调”的驱动。
@@ -18889,7 +20363,7 @@ async function genDialog(cfg) {
     try {
       text = await runGenAskLoop({ system: buildGenSystem(cfg.label, !!cfg.plural, cfg.extra), initial });
     } catch (e) {
-      toast(e.cancelled ? '已取消' : 'AI 生成失败：' + e.message, e.cancelled ? 'success' : 'error');
+      toast(e.cancelled ? 'Đã hủy' : 'AI tạo thất bại: ' + e.message, e.cancelled ? 'success' : 'error');
       return false;
     }
     if (text === null) return false;
@@ -18922,7 +20396,7 @@ async function genTextDialog(cfg) {
     try {
       text = await runGenAskLoop({ system: cfg.system, initial });
     } catch (e) {
-      toast(e.cancelled ? '已取消' : 'AI 生成失败：' + e.message, e.cancelled ? 'success' : 'error');
+      toast(e.cancelled ? 'Đã hủy' : 'AI tạo thất bại: ' + e.message, e.cancelled ? 'success' : 'error');
       return false;
     }
     if (text === null) return false;
@@ -18946,11 +20420,11 @@ function openGenRequester(opts) {
     title: `✨ ${opts.title}`,
     body: `
       <div class="field">
-        <label>你想生成什么？一句话即可，AI 会先提问澄清</label>
-        <textarea id="gen-req-input" rows="4" placeholder="${esc(opts.placeholder || '例如：…')}"></textarea>
+        <label>Bạn muốn tạo gì? Chỉ cần một câu ngắn, AI sẽ hỏi làm rõ trước</label>
+        <textarea id="gen-req-input" rows="4" placeholder="${esc(opts.placeholder || 'Ví dụ: …')}"></textarea>
       </div>
-      <div class="muted">${opts.hint ? opts.hint : ''} 生成过程会先向你提问（可跳过），结果出来后确认/勾选再入库。</div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button><button class="btn" data-action="gen-run">✨ 开始生成</button>`
+      <div class="muted">${opts.hint ? opts.hint + ' ' : ''}Quá trình tạo sẽ hỏi bạn trước (có thể bỏ qua), có kết quả rồi bạn xác nhận/tích chọn trước khi lưu vào kho.</div>`,
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="gen-run">✨ Bắt đầu tạo</button>`
   });
 }
 
@@ -18979,11 +20453,11 @@ function matchCategoryId(name) {
 // ---------- 各实体：批量新建（页签头部入口） ----------
 function genQuickPlotlines() {
   openGenRequester({
-    title: 'AI 生成剧情线',
-    placeholder: '例如：生成 1 条主线 + 2 条支线，修仙争霸背景下，主线和支线彼此交织',
-    hint: '生成多条时可直接勾选需要入库的线。',
+    title: 'Sinh tuyến truyện bằng AI',
+    placeholder: 'Ví dụ: Tạo 1 tuyến chính + 2 tuyến phụ đan xen nhau về công nghiệp hóa và tranh đấu cung đình',
+    hint: 'Khi tạo nhiều tuyến có thể tích chọn những tuyến muốn lưu vào kho.',
     onSubmit: async (req) => {
-      if (!req.trim()) { toast('请先描述需求', 'error'); return; }
+      if (!req.trim()) { toast('Vui lòng nhập yêu cầu trước', 'error'); return; }
       const ok = await genDialog({
         label: 'plotline', plural: true, initial: req,
         onApply: async (items) => {
@@ -18991,11 +20465,11 @@ function genQuickPlotlines() {
           for (const it of items) {
             const title = String(it.title || '').trim();
             if (!title) continue;
-            const kind = /支线|side/i.test(it.kind || '') ? 'side' : 'main';
+            const kind = /支线|phụ|side/i.test(it.kind || '') ? 'side' : 'main';
             await api('/plotlines', { method: 'POST', body: { work_id: state.workId, title, kind, summary: it.summary || '', position: state.plotlines.length + n } });
             n++;
           }
-          toast(n ? `已新建 ${n} 条剧情线` : '没有可导入的剧情线', n ? 'success' : 'error');
+          toast(n ? `Đã tạo mới ${n} tuyến truyện` : 'Không có tuyến truyện hợp lệ để lưu', n ? 'success' : 'error');
           await genRefresh();
         }
       });
@@ -19011,14 +20485,14 @@ function genParseVolumeBlock(text) {
   for (const raw of lines) {
     const line = raw.trim();
     if (!line) continue;
-    let m = line.match(/^卷名\s*[:：]\s*(.+)$/);
+    let m = line.match(/^(?:卷名|Tên quyển)\s*[:：]\s*(.+)$/i);
     if (m) { block.title = m[1].trim(); continue; }
-    m = line.match(/^卷简介\s*[:：]\s*([\s\S]*)$/);
+    m = line.match(/^(?:卷简介|Tóm tắt quyển)\s*[:：]\s*([\s\S]*)$/i);
     if (m) { block.summary = m[1].trim(); continue; }
-    m = line.match(/^章节\s*\d+\s*[:：]\s*(.*)$/);
+    m = line.match(/^(?:章节|Chương)\s*\d+\s*[:：]\s*(.*)$/i);
     if (m) {
       const [t, s] = m[1].trim().split(/[|｜]/).map((x) => x.trim());
-      block.chapters.push({ title: t || `第${block.chapters.length + 1}章`, summary: s || '' });
+      block.chapters.push({ title: t || `Chương ${block.chapters.length + 1}`, summary: s || '' });
       continue;
     }
     if (block.summary) block.summary += '\n' + line;
@@ -19028,17 +20502,17 @@ function genParseVolumeBlock(text) {
 
 function genQuickOutline() {
   openGenRequester({
-    title: 'AI 生成整卷大纲',
-    placeholder: '例如：写第一卷“少年觉醒”，7-9 章，从废材觉醒到初露锋芒',
-    hint: 'AI 会一次生成 1-3 卷，每卷含若干章（标题+摘要）。勾选要导入的卷，确认后自动创建卷与章节框架（只建标题与摘要，不生成正文）。',
+    title: 'Sinh dàn ý cả quyển bằng AI',
+    placeholder: 'Ví dụ: Lập Quyển 2 "Nam Khê Thành Hình", 7–9 chương về mở xưởng xi măng và thủy lực',
+    hint: 'AI tạo 1–3 quyển kèm tiêu đề và tóm tắt từng chương (không viết chính văn).',
     onSubmit: async (req) => {
-      if (!req.trim()) { toast('请先描述需求', 'error'); return; }
+      if (!req.trim()) { toast('Vui lòng nhập yêu cầu trước', 'error'); return; }
       const ok = await genDialog({
         label: 'volume', plural: true, initial: req,
         extra: '整卷大纲的格式要求：每个候选项代表“一卷”。先输出“卷名：…”和“卷简介：…”，随后逐行输出“章节N：标题|摘要”（N 从 1 开始，每卷建议 3-10 章；摘要为一句话大纲）。不同卷之间用单独一行“=====”分隔。只给出卷与章节的标题/摘要（细纲），不要生成正文。',
         customParse: (text) => genSplitItems(text).map((b) => genParseVolumeBlock(b)).filter((v) => v.title),
         onApply: async (volumes) => {
-          if (!volumes.length) { toast('没有可导入的卷', 'error'); return; }
+          if (!volumes.length) { toast('Không có quyển hợp lệ để lưu', 'error'); return; }
           let count = 0;
           for (const v of volumes) {
             const vol = await api('/volumes', { method: 'POST', body: { work_id: state.workId, title: String(v.title || '').slice(0, 60), summary: v.summary || '', position: state.volumes.length } });
@@ -19050,7 +20524,7 @@ function genQuickOutline() {
               count++;
             }
           }
-          toast(`已创建 ${volumes.length} 卷、${count} 个章节`, 'success');
+          toast(`Đã tạo ${volumes.length} quyển và ${count} chương`, 'success');
           await genRefresh();
         }
       });
@@ -19061,11 +20535,11 @@ function genQuickOutline() {
 
 function genQuickTerms() {
   openGenRequester({
-    title: 'AI 生成设定词条',
-    placeholder: '例如：为修仙世界生成 5 条词条：灵根、功法、丹药、门派、境界体系',
-    hint: '一次生成多条词条，勾选后批量入库；分类会优先匹配现有分类，缺失时自动新建。',
+    title: 'Sinh mục thiết lập bằng AI',
+    placeholder: 'Ví dụ: Tạo 5 mục thiết lập: quy trình lọc nước, lò vôi thủ công, tiền tệ, hộ vệ phủ, luật diêm thiết',
+    hint: 'Có thể tạo nhiều mục cùng lúc rồi tích chọn lưu; hệ thống tự ghép nhóm có sẵn hoặc tạo nhóm mới.',
     onSubmit: async (req) => {
-      if (!req.trim()) { toast('请先描述需求', 'error'); return; }
+      if (!req.trim()) { toast('Vui lòng nhập yêu cầu trước', 'error'); return; }
       const ok = await genDialog({
         label: 'term', plural: true, initial: req,
         onApply: async (items) => {
@@ -19076,7 +20550,7 @@ function genQuickTerms() {
             if (!title) continue;
             const catName = String(it.category || '').trim();
             let category_id = matchCategoryId(catName);
-            if (category_id === null && catName && catName !== '未分类') {
+            if (category_id === null && catName && catName !== '未分类' && catName !== 'Chưa phân loại') {
               if (!createdCats[catName]) {
                 const cat = await api('/categories', { method: 'POST', body: { work_id: state.workId, name: catName.slice(0, 20), color: pickColor(), position: state.categories.length } });
                 createdCats[catName] = cat.id;
@@ -19086,7 +20560,7 @@ function genQuickTerms() {
             await api('/terms', { method: 'POST', body: { work_id: state.workId, category_id: category_id || null, title, content: it.content || '', tags: cleanCsv(it.tags) } });
             n++;
           }
-          toast(n ? `已新建 ${n} 个词条` : '没有可导入的词条', n ? 'success' : 'error');
+          toast(n ? `Đã tạo mới ${n} mục thiết lập` : 'Không có mục nào hợp lệ để lưu', n ? 'success' : 'error');
           await genRefresh();
         }
       });
@@ -19097,11 +20571,11 @@ function genQuickTerms() {
 
 function genQuickCharacters() {
   openGenRequester({
-    title: 'AI 生成角色',
-    placeholder: '例如：生成 3 个主要角色：天才剑修女主、腹黑商贾男主、忠犬护卫，包含完整档案',
-    hint: '每个角色生成完整档案（含对话示例与系统提示）；生成多条时勾选需要入库的角色。',
+    title: 'Sinh nhân vật bằng AI',
+    placeholder: 'Ví dụ: Tạo 3–5 nhân vật cho chặng thủy lực: thợ đá trẻ, quan đốc công, thương nhân buôn vôi… (khuyên dùng 3–8 vai/lượt; cần 200 vai hãy dùng Nhập lô JSON)',
+    hint: 'Mỗi nhân vật có hồ sơ đầy đủ (gồm thoại mẫu và lời nhắc hệ thống); tạo nhiều nhân vật thì tích chọn trước khi lưu.',
     onSubmit: async (req) => {
-      if (!req.trim()) { toast('请先描述需求', 'error'); return; }
+      if (!req.trim()) { toast('Vui lòng nhập yêu cầu trước', 'error'); return; }
       const ok = await genDialog({
         label: 'character', plural: true, initial: req,
         onApply: async (items) => {
@@ -19113,7 +20587,7 @@ function genQuickCharacters() {
             await api('/characters', { method: 'POST', body: { work_id: state.workId, name, identity: cleanGenField(it.identity), appearance: cleanGenField(it.appearance), personality: cleanGenField(it.personality), background: cleanGenField(it.background), status: cleanGenField(it.status), avatar_color: pickColor(), mes_example: cleanGenField(it.mes_example), tags: cleanCsv(it.tags), system_prompt: cleanGenField(it.system_prompt) } });
             n++;
           }
-          toast(n ? `已新建 ${n} 个角色` : '没有可导入的角色', n ? 'success' : 'error');
+          toast(n ? `Đã tạo mới ${n} nhân vật` : 'Không có nhân vật hợp lệ để lưu', n ? 'success' : 'error');
           await genRefresh();
         }
       });
@@ -19180,11 +20654,11 @@ function genFillFromModal(kind) {
   closeModal();
 
   openGenRequester({
-    title: `AI 生成「${spec.label}」并填入表单`,
-    placeholder: '描述你想生成的内容，AI 会先提问澄清',
+    title: `AI tạo «${spec.label}» và điền vào biểu mẫu`,
+    placeholder: 'Mô tả nội dung bạn muốn tạo, AI sẽ hỏi làm rõ trước',
     hint: spec.rules ? spec.rules : '',
     onSubmit: async (req) => {
-      if (!req.trim()) { toast('请先描述需求', 'error'); restoreDraft(); return; }
+      if (!req.trim()) { toast('Vui lòng nhập yêu cầu trước', 'error'); restoreDraft(); return; }
       const base = baseOf();
       try {
         const ok = await genDialog({
@@ -19193,12 +20667,12 @@ function genFillFromModal(kind) {
             const parsed = items && items.length ? items[0] : {};
             const merged = mergeParsedEntity(kind, base, draft, parsed);
             reopen(merged);
-            toast('AI 结果已回填表单，请确认后保存', 'success');
+            toast('Đã điền kết quả AI vào biểu mẫu, hãy kiểm tra rồi lưu', 'success');
           }
         });
         if (!ok) restoreDraft();
       } catch (e) {
-        toast('AI 生成失败：' + e.message, 'error');
+        toast('AI tạo thất bại: ' + e.message, 'error');
         restoreDraft();
       }
     }
@@ -19350,14 +20824,14 @@ function openTermLinkModal() {
   }
   const text = sel?.toString().trim() || '';
   openModal({
-    title: '关联设定词条',
+    title: 'Gắn liên kết thuật ngữ / thiết lập',
     body: `
-      <div class="mb-8">选中文本：<b>${esc(text || '（未选中文本，将使用词条名）')}</b></div>
-      <input id="link-term-search" placeholder="搜索词条..." class="mb-8" style="width:100%">
+      <div class="mb-8">Đoạn chữ đang chọn: <b>${esc(text || '(Chưa bôi chọn chữ — sẽ chèn tên mục)')}</b></div>
+      <input id="link-term-search" placeholder="Tìm mục từ điển..." class="mb-8" style="width:100%">
       <div id="link-term-list">
-        ${state.terms.map((t) => `<div class="term-item" data-action="insert-term-link" data-id="${t.id}"><b>${esc(t.title)}</b><span class="muted grow">${esc((t.content || '').slice(0, 50))}</span></div>`).join('') || '<div class="muted">暂无词条，请先到设定库创建</div>'}
+        ${state.terms.map((t) => `<div class="term-item" data-action="insert-term-link" data-id="${t.id}"><b>${esc(t.title)}</b><span class="muted grow">${esc((t.content || '').slice(0, 50))}</span></div>`).join('') || '<div class="muted">Chưa có mục từ điển nào, hãy tạo bên Thiết lập thế giới trước</div>'}
       </div>`,
-    footer: `<button class="btn secondary" data-close-modal>取消</button>`
+    footer: `<button class="btn secondary" data-close-modal>Hủy</button>`
   });
 }
 
@@ -19763,9 +21237,9 @@ async function handleAction(action, actionEl, e) {
 
       case 'delete-volume': {
         const id = Number(actionEl.dataset.id);
-        if (!confirm(`确定删除卷“${state.volumes.find((v) => v.id === id)?.title || ''}”？`)) break;
+        if (!confirm(`Xác nhận xóa quyển «${state.volumes.find((v) => v.id === id)?.title || ''}»?`)) break;
         await api(`/volumes/${id}`, { method: 'DELETE' });
-        toast('已删除', 'success');
+        toast('Đã xóa quyển', 'success');
         await loadWorkData(true);
         await render();
         break;
@@ -19794,7 +21268,7 @@ async function handleAction(action, actionEl, e) {
 
       case 'delete-plotline': {
         const id = Number(actionEl.dataset.id);
-        if (!confirm('确定删除该剧情线？')) break;
+        if (!confirm('Xác nhận xóa tuyến truyện này?')) break;
         await api(`/plotlines/${id}`, { method: 'DELETE' });
         if (state.currentPlotlineId === id) state.currentPlotlineId = null;
         await loadWorkData(true);
@@ -19807,12 +21281,51 @@ async function handleAction(action, actionEl, e) {
         await render();
         break;
 
+      case 'plot-kind-filter':
+        state.plotKindFilter = actionEl.dataset.kind || 'all';
+        await render();
+        break;
+
+      case 'add-plotline-char': {
+        const plotId = Number(actionEl.dataset.plot || state.currentPlotlineId);
+        const linked = new Set(state.plotlineCharacters.filter((pc) => pc.plotline_id === plotId).map((pc) => pc.character_id));
+        const avail = state.characters.filter((c) => !linked.has(c.id));
+        if (!avail.length) { toast('Tất cả nhân vật đã được gắn vào tuyến này', 'success'); break; }
+        const pl = state.plotlines.find((p) => p.id === plotId);
+        openModal({
+          title: `Gắn nhân vật vào tuyến · ${pl ? plotlineDisplayTitle(pl) : ''}`,
+          body: `
+            <div class="form-grid">
+              <div class="field full"><label>Chọn nhân vật (${avail.length} chưa gắn)</label>
+                <select name="character_id">
+                  ${avail.map((c) => `<option value="${c.id}">${esc(c.name)} — ${esc(String(c.identity || '').slice(0, 48))}</option>`).join('')}
+                </select>
+              </div>
+              <div class="field full"><label>Vai trò / Trạng thái trên tuyến</label><input name="status" placeholder="Ví dụ: Chỉ huy thực địa Kỷ 2, đối trọng phía Triều Đình"></div>
+              <div class="field full"><label>Ghi chú</label><textarea name="notes" rows="3"></textarea></div>
+              <input type="hidden" name="work_id" value="${state.workId}">
+              <input type="hidden" name="plotline_id" value="${plotId}">
+            </div>`,
+          footer: `<button class="btn secondary" data-close-modal>Hủy</button><button class="btn" data-action="save-plotline-char" data-id="">Gắn vào tuyến</button>`
+        });
+        break;
+      }
+
+      case 'delete-plotline-char': {
+        const id = Number(actionEl.dataset.id);
+        await api(`/plotline_characters/${id}`, { method: 'DELETE' });
+        state.plotlineCharacters = state.plotlineCharacters.filter((p) => p.id !== id);
+        toast('Đã gỡ nhân vật khỏi tuyến', 'success');
+        await render();
+        break;
+      }
+
       case 'save-plotline': {
         const modal = $('.modal');
         const data = collectModalData(modal);
         // D5：用户手动输入“主线：/支线：”前缀时存储前剥离，显示层按 kind 统一加前缀
-        if (data.title) data.title = data.title.replace(/^(?:主线|支线)\s*[:：]\s*/, '').trim();
-        if (!data.title) { toast('剧情线名称不能为空', 'error'); break; }
+        if (data.title) data.title = data.title.replace(/^(?:主线|支线|Tuyến chính|Tuyến phụ)\s*[:：]\s*/i, '').trim();
+        if (!data.title) { toast('Tên tuyến truyện không được trống', 'error'); break; }
         const id = actionEl.dataset.id;
         const saved = id
           ? await api(`/plotlines/${id}`, { method: 'PUT', body: data })
@@ -19843,7 +21356,7 @@ async function handleAction(action, actionEl, e) {
       case 'delete-chapter': {
         const id = Number(actionEl.dataset.id);
         const ch = state.chapters.find((c) => c.id === id);
-        if (!confirm(`确定删除“${ch?.title || ''}”？`)) break;
+        if (!confirm(`Xác nhận xóa «${ch?.title || ''}»?`)) break;
         await api(`/chapters/${id}`, { method: 'DELETE' });
         if (state.currentChapterId === id) state.currentChapterId = null;
         await loadWorkData(true);
@@ -20485,7 +21998,7 @@ async function handleAction(action, actionEl, e) {
 
       case 'context-char-toggle': {
         const chapter = state.chapters.find((c) => c.id === state.currentChapterId);
-        if (!chapter) break;
+        if (!chapter) { toast('Hãy chọn/mở một chương trước để ghim nhân vật', 'error'); break; }
         const id = Number(actionEl.dataset.id);
         const ids = String(chapter.context_character_ids || '').split(',').map((s) => Number(s)).filter((n) => Number.isFinite(n) && n > 0);
         const has = ids.includes(id);
@@ -20494,11 +22007,12 @@ async function handleAction(action, actionEl, e) {
         try {
           const saved = await api(`/chapters/${chapter.id}`, { method: 'PUT', body: { context_character_ids: ids.join(',') } });
           upsertState('chapters', saved);
-          toast('已更新本章强制带入角色', 'success');
+          toast('Đã cập nhật danh sách nhân vật ghim bắt buộc cho chương này', 'success');
         } catch (e) {
-          toast('保存失败：' + e.message, 'error');
+          toast('Lưu thất bại: ' + e.message, 'error');
         }
-        renderReference('context');
+        if (state.view === 'settings') await render();
+        else renderReference('context');
         break;
       }
 
@@ -20564,10 +22078,15 @@ async function handleAction(action, actionEl, e) {
         openCategoryModal();
         break;
 
+      case 'edit-category':
+        openCategoryModal(state.categories.find((c) => c.id === Number(actionEl.dataset.id)));
+        break;
+
       case 'delete-category': {
         const id = Number(actionEl.dataset.id);
-        if (!confirm('删除该分类？词条不会被删除。')) break;
+        if (!confirm('Xóa nhóm danh mục này? Các mục từ điển bên trong vẫn được giữ lại.')) break;
         await api(`/categories/${id}`, { method: 'DELETE' });
+        if (state.currentCategoryId === id) state.currentCategoryId = 'all';
         await loadWorkData(true);
         await render();
         break;
@@ -20576,10 +22095,186 @@ async function handleAction(action, actionEl, e) {
       case 'save-category': {
         const modal = $('.modal');
         const data = collectModalData(modal);
-        const saved = await api('/categories', { method: 'POST', body: data });
+        const id = actionEl.dataset.id;
+        const saved = id
+          ? await api(`/categories/${id}`, { method: 'PUT', body: data })
+          : await api('/categories', { method: 'POST', body: data });
         upsertState('categories', saved);
         closeModal();
         await render();
+        break;
+      }
+
+      case 'set-terms-mode':
+        state.termsMode = actionEl.dataset.mode === 'glossary' ? 'glossary' : 'world';
+        try { localStorage.setItem('ns_terms_mode', state.termsMode); } catch (_) {}
+        await render();
+        break;
+
+      case 'select-world-entry':
+        state.currentWorldEntryId = Number(actionEl.dataset.id);
+        await render();
+        break;
+
+      case 'world-filter':
+        state.worldFilter = actionEl.dataset.filter || 'all';
+        await render();
+        break;
+
+      case 'save-world-inline':
+        await saveWorldInline(actionEl.dataset.id);
+        break;
+
+      case 'world-entry-versions':
+        await openWorldVersionsModal(actionEl.dataset.id);
+        break;
+
+      case 'preview-world-activation': {
+        const chOpts = state.chapters.map((c) => `<option value="${c.id}" ${Number(c.id) === Number(state.currentChapterId) ? 'selected' : ''}>${esc(c.title)}</option>`).join('');
+        openModal({
+          title: '🧪 Mô phỏng kích hoạt Thế giới quan & Thuật ngữ',
+          body: `
+            <div class="row mb-12" style="gap:8px;flex-wrap:wrap">
+              <label>Chọn chương kiểm tra:</label>
+              <select id="wp-chapter-select" class="grow">${chOpts || '<option value="">(Chưa có chương)</option>'}</select>
+              <button class="btn small" data-action="run-world-preview">Chạy kiểm tra</button>
+            </div>
+            <div id="wp-result" class="muted">Đang tải kết quả mô phỏng…</div>`,
+          footer: `<button class="btn secondary" data-close-modal>Đóng</button>`,
+          large: true
+        });
+        const selId = Number($('#wp-chapter-select')?.value) || 0;
+        if (selId) await loadWorldPreviewResult(selId);
+        break;
+      }
+
+      case 'run-world-preview': {
+        const selId = Number($('#wp-chapter-select')?.value) || 0;
+        await loadWorldPreviewResult(selId);
+        break;
+      }
+
+      case 'world-version-diff':
+        await toggleWorldVersionDiff(actionEl.dataset.entry, actionEl.dataset.version);
+        break;
+
+      case 'world-version-rollback':
+        await rollbackWorldVersion(actionEl.dataset.entry, actionEl.dataset.version);
+        break;
+
+      case 'sync-world-to-term':
+        await syncWorldToTerm(actionEl.dataset.id);
+        break;
+
+      case 'promote-term-to-world':
+        await promoteTermToWorld(actionEl.dataset.id);
+        break;
+
+      case 'char-tag-filter':
+        state.characterTagFilter = actionEl.dataset.tag || '';
+        await render();
+        break;
+
+      case 'char-preview-scene':
+        try {
+          await loadCharScenePreview(true);
+        } catch (e) {
+          toast('Không kiểm được nhân vật cảnh: ' + e.message, 'error');
+        }
+        break;
+
+      case 'outline-status-filter':
+        state.outlineStatusFilter = actionEl.dataset.status || 'all';
+        await render();
+        break;
+
+      case 'outline-expand-all':
+        $$('.mind-node').forEach((n) => n.classList.add('open'));
+        state.outlineCollapsedVols = {};
+        if (state.outlineMode === 'list') renderOutlineContentOnly();
+        break;
+
+      case 'outline-collapse-all':
+        $$('.mind-node').forEach((n) => n.classList.remove('open'));
+        state.outlineCollapsedVols = Object.fromEntries(state.volumes.map((v) => [v.id, true]));
+        if (state.outlineMode === 'list') renderOutlineContentOnly();
+        break;
+
+      case 'toggle-outline-vol': {
+        const vid = Number(actionEl.dataset.id);
+        state.outlineCollapsedVols = state.outlineCollapsedVols || {};
+        state.outlineCollapsedVols[vid] = !state.outlineCollapsedVols[vid];
+        renderOutlineContentOnly();
+        break;
+      }
+
+      case 'view-chapter-bp': {
+        const ch = state.chapters.find((c) => c.id === Number(actionEl.dataset.id));
+        if (ch) openOutlineBlueprintModal(ch);
+        break;
+      }
+
+      case 'save-outline-bp': {
+        const cid = Number(actionEl.dataset.id);
+        const bp = {
+          scene_goal: ($('#obp-goal')?.value || '').trim(),
+          plot_points: ($('#obp-points')?.value || '').trim(),
+          conflicts: ($('#obp-conflicts')?.value || '').trim(),
+          character_changes: ($('#obp-changes')?.value || '').trim(),
+          hook: ($('#obp-hook')?.value || '').trim(),
+          references: ($('#obp-refs')?.value || '').trim(),
+          target_words: resolveTargetWords(),
+        };
+        const saved = await api(`/chapters/${cid}`, { method: 'PUT', body: { blueprint_json: JSON.stringify(bp) } });
+        upsertState('chapters', saved);
+        closeModal();
+        toast('Đã lưu Blueprint dàn ý chương', 'success');
+        await render();
+        break;
+      }
+
+      case 'open-settings-tab':
+        state.settingsTab = actionEl.dataset.tab || 'terms';
+        goView('settings');
+        await render();
+        break;
+
+      case 'open-ledger-modal':
+        await openLedgerQuickModal(actionEl.dataset.kind);
+        break;
+
+      case 'ledger-add-event': {
+        const mode = actionEl.dataset.kind || 'custom';
+        const isFs = mode === 'foreshadow';
+        const kind = isFs ? 'foreshadow' : ($('#new-ev-kind')?.value || 'event');
+        const chId = Number(isFs ? $('#new-fs-chapter')?.value : $('#new-ev-chapter')?.value) || undefined;
+        const summary = String((isFs ? $('#new-fs-summary')?.value : $('#new-ev-summary')?.value) || '').trim();
+        if (!summary) { toast('Hãy nhập nội dung trước khi lưu', 'warn'); break; }
+        try {
+          await api('/novel/events', {
+            method: 'POST',
+            body: { work_id: state.workId, chapter_id: chId, kind, summary, foreshadow_status: isFs ? 'open' : undefined }
+          });
+          toast(isFs ? 'Đã gieo phục bút mới' : 'Đã ghi vào sổ sự kiện', 'success');
+          await openLedgerQuickModal(isFs ? 'foreshadows' : 'events');
+          refreshMemoryLedgerCounts();
+        } catch (e) {
+          toast('Không thể ghi sổ: ' + e.message, 'error');
+        }
+        break;
+      }
+
+      case 'ledger-fs-status': {
+        const id = Number(actionEl.dataset.id);
+        const status = actionEl.dataset.status;
+        try {
+          await api(`/novel/foreshadows/${id}/status`, { method: 'POST', body: { status } });
+          toast(status === 'resolved' ? 'Đã đánh dấu thu lưới' : status === 'dropped' ? 'Đã bỏ qua phục bút' : 'Đã mở lại phục bút', 'success');
+          await openLedgerQuickModal('foreshadows');
+          refreshMemoryLedgerCounts();
+        } catch (e) {
+          toast('Cập nhật thất bại: ' + e.message, 'error');
+        }
         break;
       }
 
@@ -20603,7 +22298,7 @@ async function handleAction(action, actionEl, e) {
 
       case 'delete-term': {
         const id = Number(actionEl.dataset.id);
-        if (!confirm('删除该词条？正文中的关联会变成普通文本。')) break;
+        if (!confirm('Xóa mục thuật ngữ này? Các liên kết trong nội dung chương sẽ trở về chữ thường.')) break;
         await api(`/terms/${id}`, { method: 'DELETE' });
         state.currentTermId = null;
         state.termsCache.delete(id); // F-32：同步删除缓存，避免词条链接/悬浮提示读到已删词条
@@ -20655,17 +22350,17 @@ async function handleAction(action, actionEl, e) {
           upsertState('characters', saved);
           state.charsCache.set(saved.id, saved);
           closeModal();
-          toast('已同步为当前状态', 'success');
+          toast('Đã đồng bộ làm trạng thái hiện tại', 'success');
           await render();
         } catch (e) {
-          toast('同步失败：' + e.message, 'error');
+          toast('Đồng bộ thất bại: ' + e.message, 'error');
         }
         break;
       }
 
       case 'delete-character': {
         const id = Number(actionEl.dataset.id);
-        if (!confirm('删除该角色？关联关系也会删除。')) break;
+        if (!confirm('Xóa nhân vật này? Các liên kết quan hệ cũng sẽ bị xóa.')) break;
         await api(`/characters/${id}`, { method: 'DELETE' });
         state.currentCharacterId = null;
         await loadWorkData(true);
@@ -20692,11 +22387,21 @@ async function handleAction(action, actionEl, e) {
         openRelationModal(Number(actionEl.dataset.id || state.currentCharacterId));
         break;
 
+      case 'edit-relation': {
+        const rel = state.relations.find((r) => Number(r.id) === Number(actionEl.dataset.id));
+        if (rel) openRelationModal(rel.from_character_id, rel);
+        break;
+      }
+
       case 'save-relation': {
         const modal = $('.modal');
         const data = collectModalData(modal);
-        if (!data.to_character_id) { toast('请选择关联角色', 'error'); break; }
-        const saved = await api('/relations', { method: 'POST', body: { ...data, to_character_id: Number(data.to_character_id), from_character_id: Number(data.from_character_id) } });
+        if (!data.to_character_id) { toast('Hãy chọn nhân vật liên quan', 'error'); break; }
+        const id = Number(actionEl.dataset.id || 0);
+        const body = { ...data, work_id: Number(data.work_id), to_character_id: Number(data.to_character_id), from_character_id: Number(data.from_character_id) };
+        const saved = id
+          ? await api(`/relations/${id}`, { method: 'PUT', body })
+          : await api('/relations', { method: 'POST', body });
         upsertState('relations', saved);
         closeModal();
         await render();
@@ -21032,6 +22737,16 @@ async function handleAction(action, actionEl, e) {
         await saveSTWorkNote();
         break;
 
+      case 'st-diag-refresh':
+        state.lastStCtx = null;
+        await loadStContextDiagnostics();
+        toast('Đã tính lại ngân sách ngữ cảnh', 'success');
+        break;
+
+      case 'open-full-context':
+        await openFullContextModal();
+        break;
+
       case 'save-st-chapter-note':
         await saveSTChapterNote();
         break;
@@ -21042,6 +22757,14 @@ async function handleAction(action, actionEl, e) {
 
       case 'scan-edit-rules':
         await scanEditRules();
+        break;
+
+      case 'preview-edit-rules':
+        await previewEditRulesModal();
+        break;
+
+      case 'apply-edit-preset':
+        await applyEditPreset();
         break;
 
       // R09：作者样文 / 文风档案 / 三级意图
@@ -21076,6 +22799,22 @@ async function handleAction(action, actionEl, e) {
         await saveAuthorIntents();
         break;
 
+      case 'save-work-style':
+        await saveWorkStyleGuide();
+        break;
+
+      case 'view-style-contract':
+        await openStyleContractModal();
+        break;
+
+      case 'open-redline-scan':
+        openRedlineScanModal();
+        break;
+
+      case 'run-redline-scan':
+        await runRedlineScanTest();
+        break;
+
       // R10：故事状态与披露视图
       case 'toggle-story-state':
         await toggleStoryState();
@@ -21093,6 +22832,51 @@ async function handleAction(action, actionEl, e) {
         const ui = storyStateCharUi();
         ui.limit = (Number(ui.limit) || 80) + 80;
         applyStoryStateFilter();
+        break;
+      }
+
+      case 'ss-fact-add': {
+        const subject = ($('#ssf-subject')?.value || '').trim();
+        const predicate = ($('#ssf-predicate')?.value || '').trim();
+        const value = ($('#ssf-value')?.value || '').trim();
+        const scope = $('#ssf-scope')?.value || 'CANON_KNOWLEDGE';
+        const holder_id = Number($('#ssf-holder')?.value) || null;
+        const status = $('#ssf-status')?.value || 'established';
+        const effNum = Math.max(1, Number($('#ssf-eff')?.value) || 1);
+        const chapter_id = Number(state.storyStateChapterId || state.currentChapterId || state.chapters?.[0]?.id) || null;
+        if (!subject || !predicate || !value) { toast('Hãy nhập đủ Chủ thể, Thuộc tính và Nội dung', 'warn'); break; }
+        try {
+          await api('/novel/state/facts', {
+            method: 'POST',
+            body: { work_id: state.workId, chapter_id, subject, predicate, value, scope, holder_id, status, effective_from: effNum - 1 }
+          });
+          state.storyState = null; state.aiContext = null;
+          toast('Đã ghi nhận sự thật / bí mật mới', 'success');
+          await render();
+        } catch (e) { toast('Lỗi lưu sự thật: ' + e.message, 'error'); }
+        break;
+      }
+
+      case 'ss-fact-del': {
+        const id = Number(actionEl.dataset.id);
+        if (!id || !confirm('Xóa mục sự thật này khỏi Trạng thái truyện?')) break;
+        try {
+          await api(`/novel/state/facts?work_id=${state.workId}&id=${id}`, { method: 'DELETE' });
+          state.storyState = null; state.aiContext = null;
+          toast('Đã xóa sự thật', 'success');
+          await render();
+        } catch (e) { toast('Xóa thất bại: ' + e.message, 'error'); }
+        break;
+      }
+
+      case 'ss-jump-char': {
+        const cid = Number(actionEl.dataset.id);
+        if (cid) {
+          state.currentCharacterId = cid;
+          state.settingsTab = 'characters';
+          goView('settings');
+          await render();
+        }
         break;
       }
 
@@ -21448,17 +23232,83 @@ async function handleAction(action, actionEl, e) {
         genQuickCharacters();
         break;
 
+      case 'batch-import-characters':
+        openBatchCharactersModal();
+        break;
+
+      case 'batch-chars-json-submit': {
+        const raw = $('#batch-char-raw')?.value || '';
+        const plotlineId = Number($('#batch-char-plotline')?.value) || 0;
+        let items = [];
+        try {
+          items = parseBatchCharacterInput(raw);
+        } catch (e) {
+          toast('JSON hoặc định dạng danh sách không hợp lệ: ' + e.message, 'error');
+          break;
+        }
+        if (!items.length) { toast('Không tìm thấy nhân vật hợp lệ trong dữ liệu nhập', 'error'); break; }
+        const res = await api('/characters/batch', { method: 'POST', body: { work_id: state.workId, plotline_id: plotlineId || undefined, items } });
+        toast(`Đã nhập ${res.created} nhân vật mới (bỏ qua trùng/rỗng: ${res.skipped})`, 'success');
+        closeModal();
+        await genRefresh();
+        break;
+      }
+
+      case 'batch-chars-ai-submit': {
+        const total = Math.max(1, Math.min(60, Number($('#batch-ai-total')?.value) || 15));
+        const chunk = Math.max(3, Math.min(8, Number($('#batch-ai-chunk')?.value) || 5));
+        const brief = ($('#batch-ai-brief')?.value || '').trim();
+        const plotlineId = Number($('#batch-char-plotline')?.value) || 0;
+        if (!brief) { toast('Vui lòng mô tả bối cảnh phân bổ nhân vật', 'error'); break; }
+        actionEl.disabled = true;
+        try {
+          const created = await runBatchAICharacters(total, chunk, brief, plotlineId);
+          toast(created ? `Đã sinh theo lô và lưu ${created} nhân vật mới` : 'Chưa tạo được nhân vật mới nào', created ? 'success' : 'error');
+          await genRefresh();
+        } catch (e) {
+          toast('Sinh theo lô gặp lỗi: ' + e.message, 'error');
+        } finally {
+          actionEl.disabled = false;
+        }
+        break;
+      }
+
+      case 'char-knowledge-add': {
+        const charId = Number(actionEl.dataset.char || state.currentCharacterId);
+        const key = ($('#ck-key')?.value || '').trim();
+        const stateVal = $('#ck-state')?.value || 'known';
+        const chNum = Math.max(1, Number($('#ck-ch')?.value) || 1);
+        const note = ($('#ck-note')?.value || '').trim();
+        if (!key) { toast('Vui lòng nhập khóa sự kiện/bí mật', 'error'); break; }
+        await api('/novel/state/knowledge', {
+          method: 'POST',
+          body: { work_id: state.workId, character_id: charId, fact_key: key, state: stateVal, learned_chapter_index: chNum - 1, note }
+        });
+        toast('Đã lưu ký ức riêng cho nhân vật', 'success');
+        await loadCharacterKnowledgeCard(charId);
+        break;
+      }
+
+      case 'char-knowledge-del': {
+        const id = Number(actionEl.dataset.id);
+        const charId = Number(actionEl.dataset.char || state.currentCharacterId);
+        await api('/novel/state/knowledge', { method: 'DELETE', body: { id, work_id: state.workId } });
+        toast('Đã xóa mục ký ức', 'success');
+        await loadCharacterKnowledgeCard(charId);
+        break;
+      }
+
       case 'ai-gen-memory':
-        genTextAreaFlow('AI 起草长期记忆', genMemorySystem(), '例如：把最近几章确认发生的事件、新伏笔与角色状态变化整理进长期记忆', '生成的是草稿，会写入上方记忆框，你仍可修改后点“保存记忆”。', async (text) => {
+        genTextAreaFlow('AI soạn Ký ức dài hạn', genMemorySystem(), 'Ví dụ: Tổng hợp sự kiện đã xảy ra ở các chương gần đây, phục bút mới và biến chuyển nhân vật', 'Kết quả là bản nháp đưa vào ô Ký ức dài hạn, bạn có thể sửa lại trước khi bấm Lưu.', async (text) => {
           const el = $('#story-memory-input');
-          if (el) { el.value = text; toast('已写入记忆草稿，可修改后保存', 'success'); }
+          if (el) { el.value = text; toast('Đã chép bản nháp ký ức, hãy kiểm tra rồi lưu', 'success'); }
         });
         break;
 
       case 'ai-gen-work-note':
-        genTextAreaFlow('AI 起草作品作者注', genNoteSystem('work'), '例如：整部作品保持“冷幽默、快节奏、少描写多对话”的风格', '草稿会写入“作品作者注”输入框，可修改后保存。', async (text) => {
+        genTextAreaFlow('AI soạn Ghi chú tác giả cấp tác phẩm', genNoteSystem('work'), 'Ví dụ: Giữ giọng văn nghiêm túc, sắc lạnh, đối thoại gãy gọn, khóa nguyên tắc 2 bước + 3 bước', 'Bản nháp sẽ điền vào ô Ghi chú tác giả toàn truyện.', async (text) => {
           const el = $('#st-work-author-note');
-          if (el) { el.value = text; toast('已写入作品作者注草稿', 'success'); }
+          if (el) { el.value = text; toast('Đã chép bản nháp ghi chú tác phẩm', 'success'); }
         });
         break;
 
@@ -21466,10 +23316,10 @@ async function handleAction(action, actionEl, e) {
         const sel = $('#st-chapter-select');
         const chId = sel ? Number(sel.value) : state.currentChapterId;
         const ch = state.chapters.find((c) => c.id === chId) || null;
-        const noteInfo = ch ? `当前章节：${ch.title}${ch.summary ? `\n大纲摘要：${ch.summary.slice(0, 300)}` : ''}` : '';
-        genTextAreaFlow('AI 起草章节作者注', genNoteSystem('chapter'), '例如：本章需要让读者感受到主角的动摇与抉择', noteInfo ? `关联章节：\n${noteInfo}` : '生成时请结合当前章节情况。', async (text) => {
+        const noteInfo = ch ? `Chương hiện tại: ${ch.title}${ch.summary ? `\nTóm tắt: ${ch.summary.slice(0, 300)}` : ''}` : '';
+        genTextAreaFlow('AI soạn Ghi chú tác giả cấp chương', genNoteSystem('chapter'), 'Ví dụ: Chương này cần làm nổi bật mâu thuẫn kỹ thuật khi thiếu sắt rèn', noteInfo ? `Chương liên kết:\n${noteInfo}` : 'Hãy bám sát diễn biến chương hiện tại.', async (text) => {
           const el = $('#st-chapter-author-note');
-          if (el) { el.value = text; toast('已写入章节作者注草稿', 'success'); }
+          if (el) { el.value = text; toast('Đã chép bản nháp ghi chú chương', 'success'); }
         });
         break;
       }
@@ -21481,7 +23331,7 @@ async function handleAction(action, actionEl, e) {
       case 'gen-run': {
         const req = ($('#gen-req-input')?.value || '').trim();
         const submit = state.genSubmit;
-        if (!req) { toast('请先描述需求', 'error'); break; }
+        if (!req) { toast('Vui lòng nhập yêu cầu trước', 'error'); break; }
         state.genSubmit = null;
         closeModal();
         if (submit) await submit(req);
@@ -21583,16 +23433,16 @@ function highlightTerms(text, q) {
 // 命令面板只复用现有 goView()/search API，不引入新的业务入口或后端接口。
 // 搜索结果始终是候选导航；AI、正文和 Story State 都不会因打开面板而自动执行。
 const PALETTE_COMMANDS = [
-  { kind: 'command', id: 'works', icon: '📚', title: '我的作品', hint: '返回作品库', run: () => { state.workId = null; state.loadedWorkId = null; state.work = null; state.view = 'works'; return render(); } },
-  { kind: 'command', id: 'writing', icon: '✍', title: '写作台', hint: '打开当前作品的正文编辑器', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } state.view = 'writing'; return render(); } },
-  { kind: 'command', id: 'overview', icon: '▦', title: '作品总览', hint: '查看统计与最近更新', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } state.view = 'overview'; return render(); } },
-  { kind: 'command', id: 'outline', icon: '☷', title: '大纲', hint: '卷、章节与剧情结构', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('outline'); return render(); } },
-  { kind: 'command', id: 'terms', icon: '◇', title: '设定词条', hint: '管理世界设定与资料', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('terms'); return render(); } },
-  { kind: 'command', id: 'characters', icon: '♙', title: '角色档案', hint: '人物、关系与状态', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('characters'); return render(); } },
-  { kind: 'command', id: 'story-state', icon: '◈', title: '故事状态', hint: '查看经过确认的故事事实', run: () => { if (!state.workId) { toast('请先打开一部作品', 'error'); return; } goView('story-state'); return render(); } },
-  { kind: 'command', id: 'ai', icon: '✦', title: '提案与 AI 工具', hint: '打开长期记忆与待确认提案', run: async () => { if (!state.workId) { state.view = 'ai'; return render(); } if (!(await ensureSavedBeforeNavigation())) return; goView('memory'); return render(); } },
-  { kind: 'command', id: 'theme', icon: '☾', title: '切换主题', hint: '在浅色与深色之间切换', run: () => toggleTheme() },
-  { kind: 'command', id: 'global-search', icon: '⌕', title: '全局搜索', hint: '搜索章节、人物、设定与世界观', run: () => { const input = $('#global-search'); if (input) { input.focus(); input.select(); } } }
+  { kind: 'command', id: 'works', icon: '📚', title: 'Tác phẩm của tôi', hint: 'Quay về thư viện tác phẩm', run: () => { state.workId = null; state.loadedWorkId = null; state.work = null; state.view = 'works'; return render(); } },
+  { kind: 'command', id: 'writing', icon: '✍', title: 'Bàn viết', hint: 'Mở trình soạn thảo nội dung tác phẩm hiện tại', run: () => { if (!state.workId) { toast('Hãy mở một tác phẩm trước', 'error'); return; } state.view = 'writing'; return render(); } },
+  { kind: 'command', id: 'overview', icon: '▦', title: 'Tổng quan tác phẩm', hint: 'Xem thống kê và các chương cập nhật gần đây', run: () => { if (!state.workId) { toast('Hãy mở một tác phẩm trước', 'error'); return; } state.view = 'overview'; return render(); } },
+  { kind: 'command', id: 'outline', icon: '☷', title: 'Dàn ý', hint: 'Cấu trúc quyển, chương và tuyến truyện', run: () => { if (!state.workId) { toast('Hãy mở một tác phẩm trước', 'error'); return; } goView('outline'); return render(); } },
+  { kind: 'command', id: 'terms', icon: '◇', title: 'Thiết lập & Thế giới quan', hint: 'Quản lý thế giới quan nạp AI và từ điển thuật ngữ', run: () => { if (!state.workId) { toast('Hãy mở một tác phẩm trước', 'error'); return; } goView('terms'); return render(); } },
+  { kind: 'command', id: 'characters', icon: '♙', title: 'Hồ sơ nhân vật', hint: 'Nhân vật, quan hệ, bí danh và ghim AI', run: () => { if (!state.workId) { toast('Hãy mở một tác phẩm trước', 'error'); return; } goView('characters'); return render(); } },
+  { kind: 'command', id: 'story-state', icon: '◈', title: 'Trạng thái cốt truyện', hint: 'Xem sự kiện và kiến thức nhân vật đã xác nhận', run: () => { if (!state.workId) { toast('Hãy mở một tác phẩm trước', 'error'); return; } goView('story-state'); return render(); } },
+  { kind: 'command', id: 'ai', icon: '✦', title: 'Ký ức dài hạn & Đề xuất AI', hint: 'Mở tóm tắt cốt truyện và các đề xuất chờ duyệt', run: async () => { if (!state.workId) { state.view = 'ai'; return render(); } if (!(await ensureSavedBeforeNavigation())) return; goView('memory'); return render(); } },
+  { kind: 'command', id: 'theme', icon: '☾', title: 'Đổi giao diện Sáng / Tối', hint: 'Chuyển nhanh giữa nền sáng và nền tối', run: () => toggleTheme() },
+  { kind: 'command', id: 'global-search', icon: '⌕', title: 'Tìm kiếm toàn cục', hint: 'Tìm nhanh chương, nhân vật, thuật ngữ và thế giới quan', run: () => { const input = $('#global-search'); if (input) { input.focus(); input.select(); } } }
 ];
 
 function paletteQuery() {
@@ -21612,10 +23462,10 @@ function paletteResultItems(data, q) {
     title: titleOf(x), hint: hintOf(x), snippet: x.snippet || x.summary || x.content || x.identity || ''
   }));
   add('chapter', '§', data?.chapters, (x) => x.title, (x) => x.snippet || stripHtml(x.summary || x.content || '').slice(0, 80));
-  add('character', '♙', data?.characters, (x) => x.name, (x) => x.identity || '角色档案');
+  add('character', '♙', data?.characters, (x) => x.name, (x) => x.identity || 'Hồ sơ nhân vật');
   add('term', '◇', data?.terms, (x) => x.title, (x) => x.snippet || stripHtml(x.content || '').slice(0, 80));
   add('world_entry', '⌂', data?.world_entries, (x) => x.title, (x) => x.snippet || stripHtml(x.content || '').slice(0, 80));
-  add('plotline', '↝', data?.plotlines, (x) => plotlineDisplayTitle(x), (x) => x.snippet || x.summary || '剧情线');
+  add('plotline', '↝', data?.plotlines, (x) => plotlineDisplayTitle(x), (x) => x.snippet || x.summary || 'Tuyến truyện');
   return rows.filter((x) => !q || paletteMatches(x, q)).slice(0, 24);
 }
 
@@ -21635,11 +23485,11 @@ function renderCommandPalette() {
   let list = $('#command-palette-list');
   if (!list) {
     root.innerHTML = `<div class="command-palette-backdrop" data-palette-backdrop>
-      <section class="command-palette" role="dialog" aria-modal="true" aria-label="命令面板">
-        <div class="command-palette-head"><span class="command-palette-mark">⌘</span><input id="command-palette-input" type="search" autocomplete="off" placeholder="搜索命令、章节、人物、设定…" aria-controls="command-palette-list"><kbd>Esc</kbd></div>
+      <section class="command-palette" role="dialog" aria-modal="true" aria-label="Bảng lệnh nhanh">
+        <div class="command-palette-head"><span class="command-palette-mark">⌘</span><input id="command-palette-input" type="search" autocomplete="off" placeholder="Tìm lệnh, chương, nhân vật, thiết lập…" aria-controls="command-palette-list"><kbd>Esc</kbd></div>
         <div class="command-palette-status muted" id="command-palette-status" aria-live="polite"></div>
         <div class="command-palette-list" id="command-palette-list" role="listbox"></div>
-        <div class="command-palette-foot"><span><kbd>↑</kbd><kbd>↓</kbd>选择</span><span><kbd>Enter</kbd>打开</span><span><kbd>Esc</kbd>关闭</span></div>
+        <div class="command-palette-foot"><span><kbd>↑</kbd><kbd>↓</kbd>Chọn</span><span><kbd>Enter</kbd>Mở</span><span><kbd>Esc</kbd>Đóng</span></div>
       </section></div>`;
     list = $('#command-palette-list');
     const input = $('#command-palette-input');
@@ -21649,10 +23499,10 @@ function renderCommandPalette() {
       input.setSelectionRange(input.value.length, input.value.length);
     }
   }
-  if (list) list.innerHTML = items.length ? items.map((item, i) => `<button class="command-item ${i === state.commandPalette.active ? 'active' : ''}" data-palette-index="${i}" role="option" aria-selected="${i === state.commandPalette.active}"><span class="command-item-icon">${esc(item.icon || '⌕')}</span><span class="command-item-copy"><b>${highlightTerms(item.title, q)}</b><small>${highlightTerms(item.hint || '', q)}</small></span><span class="command-item-key">${item.kind === 'result' ? '结果' : ''}</span></button>`).join('') : '<div class="command-empty">没有匹配内容</div>';
+  if (list) list.innerHTML = items.length ? items.map((item, i) => `<button class="command-item ${i === state.commandPalette.active ? 'active' : ''}" data-palette-index="${i}" role="option" aria-selected="${i === state.commandPalette.active}"><span class="command-item-icon">${esc(item.icon || '⌕')}</span><span class="command-item-copy"><b>${highlightTerms(item.title, q)}</b><small>${highlightTerms(item.hint || '', q)}</small></span><span class="command-item-key">${item.kind === 'result' ? 'Kết quả' : ''}</span></button>`).join('') : '<div class="command-empty">Không có nội dung phù hợp</div>';
   const status = $('#command-palette-status');
   if (status) status.textContent = state.commandPalette.status === 'loading'
-    ? '正在搜索…'
+    ? 'Đang tìm…'
     : state.commandPalette.status === 'error'
       ? state.commandPalette.error
       : (q ? '搜索范围：章节、人物、设定、世界观、剧情线；Story State 请从命令进入' : '输入关键词搜索作品内容或命令');
@@ -21726,15 +23576,28 @@ async function navigateSearchResult(type, id, workId) {
   const crossing = targetWork && targetWork !== state.workId;
   if (crossing) {
     state.workId = targetWork; state.loadedWorkId = null; state.currentChapterId = null;
-    state.currentPlotlineId = null; state.currentTermId = null; state.currentCharacterId = null;
+    state.currentPlotlineId = null; state.currentTermId = null; state.currentWorldEntryId = null; state.currentCharacterId = null;
+    state.settingsLoadedWorkId = targetWork;
+    state.worldQuery = ''; state.termQuery = ''; state.characterQuery = ''; state.characterTagFilter = '';
+    state.plotVolumeFilter = 'all'; state.outlineQuery = ''; state.outlineStatusFilter = 'all';
   }
-  if (type === 'term') { goView('terms'); state.currentTermId = numericId; }
+  if (type === 'term') {
+    state.termsMode = 'glossary';
+    try { localStorage.setItem('ns_terms_mode', 'glossary'); } catch (_) {}
+    goView('terms');
+    state.currentTermId = numericId;
+  }
   else if (type === 'chapter') { state.currentChapterId = numericId; state.view = 'writing'; }
   else if (type === 'character') { goView('characters'); state.currentCharacterId = numericId; }
   else if (type === 'plotline') { goView('plot'); state.currentPlotlineId = numericId; }
-  else if (type === 'world_entry') goView('st');
+  else if (type === 'world_entry') {
+    state.termsMode = 'world';
+    try { localStorage.setItem('ns_terms_mode', 'world'); } catch (_) {}
+    goView('terms');
+    state.currentWorldEntryId = numericId;
+  }
   await render();
-  if (crossing) toast('已进入对应作品并定位到搜索结果', 'success');
+  if (crossing) toast('Đã mở đúng tác phẩm và định vị tới kết quả tìm kiếm', 'success');
 }
 
 // F-09：全局搜索请求序号——仅最新一次请求的结果允许写 DOM，避免慢响应覆盖新结果。
@@ -21751,13 +23614,13 @@ const debouncedSearch = debounce(async () => {
     const group = (label, items, fn) => items.length ? `
       <div class="search-group-title">${label}（${items.length}）</div>
       ${items.map(fn).join('')}` : '';
-    box.innerHTML = group('设定词条', data.terms, (t) => `<div class="search-item" data-action="search-go" data-type="term" data-id="${t.id}" data-work-id="${t.work_id || ''}"><div class="title">${highlightTerms(t.title, q)}</div><div class="snippet">${highlightTerms(t.snippet || stripHtml(t.content || '').slice(0, 60), q)}</div></div>`)
-      + group('章节/正文', data.chapters, (c) => `<div class="search-item" data-action="search-go" data-type="chapter" data-id="${c.id}" data-work-id="${c.work_id || ''}"><div class="title">${highlightTerms(c.title, q)}</div><div class="snippet">${highlightTerms(c.snippet || stripHtml(c.summary || c.content || '').slice(0, 60), q)}</div></div>`)
-      + group('角色', data.characters, (c) => `<div class="search-item" data-action="search-go" data-type="character" data-id="${c.id}" data-work-id="${c.work_id || ''}"><div class="title">${highlightTerms(c.name, q)}</div><div class="snippet">${highlightTerms(c.identity || '', q)}</div></div>`)
-      + group('剧情线', data.plotlines, (p) => `<div class="search-item" data-action="search-go" data-type="plotline" data-id="${p.id}" data-work-id="${p.work_id || ''}"><div class="title">${highlightTerms(plotlineDisplayTitle(p), q)}</div><div class="snippet">${highlightTerms(p.snippet || p.summary || '', q)}</div></div>`)
-      + group('世界观', data.world_entries, (w) => `<div class="search-item" data-action="search-go" data-type="world_entry" data-id="${w.id}" data-work-id="${w.work_id || ''}"><div class="title">${highlightTerms(w.title, q)}</div><div class="snippet">${highlightTerms(w.snippet || stripHtml(w.content || '').slice(0, 60), q)}</div></div>`)
-      + group('🧠 语义相关（共享记忆库）', data.semantic?.hits || [], (s) => `<div class="search-item"><div class="title">${highlightTerms(s.label || '记忆条目', q)} <span class="muted" style="font-size:11px">${esc(s.kind || '')} · 相关度 ${recallPercent(s.score)}%</span></div><div class="snippet">${highlightTerms(s.text || '', q)}</div></div>`);
-    if (!box.innerHTML) box.innerHTML = '<div class="muted search-empty">未找到与「' + esc(q) + '」相关的内容</div>';
+    box.innerHTML = group('Mục thiết lập', data.terms, (t) => `<div class="search-item" data-action="search-go" data-type="term" data-id="${t.id}" data-work-id="${t.work_id || ''}"><div class="title">${highlightTerms(t.title, q)}</div><div class="snippet">${highlightTerms(t.snippet || stripHtml(t.content || '').slice(0, 60), q)}</div></div>`)
+      + group('Chương / Chính văn', data.chapters, (c) => `<div class="search-item" data-action="search-go" data-type="chapter" data-id="${c.id}" data-work-id="${c.work_id || ''}"><div class="title">${highlightTerms(c.title, q)}</div><div class="snippet">${highlightTerms(c.snippet || stripHtml(c.summary || c.content || '').slice(0, 60), q)}</div></div>`)
+      + group('Nhân vật', data.characters, (c) => `<div class="search-item" data-action="search-go" data-type="character" data-id="${c.id}" data-work-id="${c.work_id || ''}"><div class="title">${highlightTerms(c.name, q)}</div><div class="snippet">${highlightTerms(c.identity || '', q)}</div></div>`)
+      + group('Tuyến truyện', data.plotlines, (p) => `<div class="search-item" data-action="search-go" data-type="plotline" data-id="${p.id}" data-work-id="${p.work_id || ''}"><div class="title">${highlightTerms(plotlineDisplayTitle(p), q)}</div><div class="snippet">${highlightTerms(p.snippet || p.summary || '', q)}</div></div>`)
+      + group('Thế giới quan', data.world_entries, (w) => `<div class="search-item" data-action="search-go" data-type="world_entry" data-id="${w.id}" data-work-id="${w.work_id || ''}"><div class="title">${highlightTerms(w.title, q)}</div><div class="snippet">${highlightTerms(w.snippet || stripHtml(w.content || '').slice(0, 60), q)}</div></div>`)
+      + group('🧠 Liên quan ngữ nghĩa (Kho nhớ)', data.semantic?.hits || [], (s) => `<div class="search-item"><div class="title">${highlightTerms(s.label || 'Mục nhớ', q)} <span class="muted" style="font-size:11px">${esc(s.kind || '')} · Liên quan ${recallPercent(s.score)}%</span></div><div class="snippet">${highlightTerms(s.text || '', q)}</div></div>`);
+    if (!box.innerHTML) box.innerHTML = '<div class="muted search-empty">Không tìm thấy nội dung liên quan tới «' + esc(q) + '»</div>';
     box.hidden = false;
   } catch (_) {
     if (seq === searchSeq) box.hidden = true;
@@ -21769,6 +23632,7 @@ document.addEventListener('change', async (e) => {
     try {
       await api('/novel/semantic', { method: 'PUT', body: { enabled: e.target.checked } });
       await renderContextTab($('#reference-list'));
+      void loadStContextDiagnostics();
     } catch (_) { /* 开关失败忽略，下次刷新可见 */ }
     return;
   }
@@ -21777,6 +23641,7 @@ document.addEventListener('change', async (e) => {
     try {
       await setRecallDedup(e.target.checked);
       await renderContextTab($('#reference-list'));
+      void loadStContextDiagnostics();
     } catch (_) { /* 开关失败忽略，下次刷新可见 */ }
     return;
   }
@@ -21818,6 +23683,45 @@ document.addEventListener('change', async (e) => {
     state.currentChapterId = Number(e.target.value);
     await render();
     persistSession();
+  }
+  if (e.target.id === 'plot-volume-filter') {
+    state.plotVolumeFilter = e.target.value || 'all';
+    await render();
+    return;
+  }
+  if (e.target.id === 'outline-plot-filter') {
+    state.outlinePlotFilter = e.target.value || 'all';
+    renderOutlineContentOnly();
+    return;
+  }
+  if (e.target.id === 'world-sort-select') {
+    state.worldSort = e.target.value || 'priority';
+    await render();
+    return;
+  }
+  if (e.target.id === 'char-scope-filter') {
+    state.charScopeFilter = e.target.value || 'all';
+    if (state.charScopeFilter === 'scene' && state.charSceneChapterId !== state.currentChapterId) {
+      try { await loadCharScenePreview(true); } catch (_) { await render(); }
+    } else {
+      await render();
+    }
+    return;
+  }
+  if (e.target.id === 'ss-chapter-select') {
+    state.storyStateChapterId = Number(e.target.value) || null;
+    state.storyState = null;
+    await render();
+    return;
+  }
+  if (e.target.id === 'ss-hide-future') {
+    storyStateCharUi().hideFuture = Boolean(e.target.checked);
+    await render();
+    return;
+  }
+  if (e.target.id === 'ev-filter-kind') {
+    filterLedgerEventsModal();
+    return;
   }
   // 日志面板筛选
   if (e.target.id === 'log-level') {
@@ -21871,28 +23775,77 @@ document.addEventListener('input', (e) => {
     const list = $('#link-term-list');
     if (!list) return;
     const items = state.terms.filter((t) => !q || t.title.toLowerCase().includes(q) || (t.content || '').toLowerCase().includes(q) || (t.tags || '').toLowerCase().includes(q));
-    list.innerHTML = items.map((t) => `<div class="term-item" data-action="insert-term-link" data-id="${t.id}"><b>${esc(t.title)}</b><span class="muted grow">${esc((t.content || '').slice(0, 50))}</span></div>`).join('') || '<div class="muted">无匹配词条</div>';
+    list.innerHTML = items.map((t) => `<div class="term-item" data-action="insert-term-link" data-id="${t.id}"><b>${esc(t.title)}</b><span class="muted grow">${esc((t.content || '').slice(0, 50))}</span></div>`).join('') || '<div class="muted">Không tìm thấy mục phù hợp</div>';
+  }
+  if (e.target.id === 'world-search') {
+    state.worldQuery = e.target.value || '';
+    const list = $('#world-entry-list');
+    if (list) list.innerHTML = renderWorldListHtml(filterWorldEntries(), state.currentWorldEntryId);
+    return;
+  }
+  if (e.target.id === 'world-inline-content' || e.target.id === 'world-modal-content') {
+    const key = e.target.id === 'world-modal-content' ? 'world-modal' : 'world';
+    const bar = $(`.ai-budget-bar[data-budget-for="${key}"]`);
+    if (bar) {
+      const bm = worldBudgetMeta(e.target.value);
+      bar.classList.remove('warn', 'ok');
+      bar.classList.add(bm.cls);
+      const firstSpan = bar.querySelector('span');
+      if (firstSpan) firstSpan.textContent = bm.text;
+    }
+    return;
+  }
+  if (e.target.id === 'story-memory-input') {
+    updateMemoryCounterUi(e.target.value);
+    return;
+  }
+  if (e.target.id === 'ev-filter-q') {
+    filterLedgerEventsModal();
+    return;
+  }
+  if (e.target.id === 'plot-search') {
+    state.plotQuery = e.target.value || '';
+    const countByPlot = new Map();
+    for (const ch of state.chapters) {
+      if (ch.plotline_id) countByPlot.set(ch.plotline_id, (countByPlot.get(ch.plotline_id) || 0) + 1);
+    }
+    const list = $('#plotline-list');
+    if (list) list.innerHTML = renderPlotListHtml(filterPlotlinesList(), state.currentPlotlineId, countByPlot);
+    return;
+  }
+  if (e.target.id === 'plot-chapter-search') {
+    state.plotChapterQuery = e.target.value || '';
+    const selected = state.plotlines.find((p) => p.id === state.currentPlotlineId) || null;
+    const volMap = new Map(state.volumes.map((v) => [v.id, v.title]));
+    const list = $('#plot-timeline-list');
+    if (list) list.innerHTML = renderPlotTimelineHtml(filterPlotNodes(selected), selected, volMap);
+    return;
+  }
+  if (e.target.id === 'outline-search') {
+    state.outlineQuery = e.target.value || '';
+    renderOutlineContentOnly();
+    return;
   }
   if (e.target.id === 'term-search') {
     // F-06：input 常驻，只重建「词条列表子容器」#term-list，避免重建 input 自身导致焦点丢失。
-    const q = e.target.value.trim().toLowerCase();
-    const items = state.terms.filter((t) => !q || t.title.toLowerCase().includes(q) || (t.content || '').toLowerCase().includes(q) || (t.tags || '').toLowerCase().includes(q));
+    state.termQuery = e.target.value || '';
     const list = $('#term-list');
-    if (list) {
-      list.innerHTML = items.map((t) => `<div class="term-item ${state.currentTermId === t.id ? 'active' : ''}" data-action="select-term" data-id="${t.id}"><b>${esc(t.title)}</b><span class="muted grow" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.tags || '')}</span></div>`).join('') || '<div class="muted">暂无词条</div>';
-    }
+    if (list) list.innerHTML = renderTermListHtml(filterTermsList(), state.currentTermId);
   }
   if (e.target.id === 'character-search') {
-    const q = e.target.value.trim().toLowerCase();
-    const items = state.characters.filter((c) => !q || c.name.toLowerCase().includes(q) || (c.identity || '').toLowerCase().includes(q) || (c.personality || '').toLowerCase().includes(q));
+    state.characterQuery = e.target.value || '';
+    const activeChapter = state.chapters.find((c) => c.id === state.currentChapterId) || null;
+    const forcedIds = new Set(String(activeChapter?.context_character_ids || '').split(',').map((s) => Number(s)).filter((n) => Number.isFinite(n) && n > 0));
     const list = $('#character-list');
-    if (list) {
-      list.innerHTML = items.map((c) => `
-        <div class="character-card ${state.currentCharacterId === c.id ? 'active' : ''}" data-action="select-character" data-id="${c.id}">
-          <span class="avatar" style="background:${esc(c.avatar_color || '#8b5cf6')}">${esc((c.name || '?').slice(0, 1))}</span>
-          <div class="grow"><div><b>${esc(c.name)}</b></div><div class="muted" style="font-size:12px">${esc(c.identity || '')}</div></div>
-        </div>`).join('') || '<div class="muted">无匹配角色</div>';
-    }
+    if (list) list.innerHTML = renderCharacterListHtml(filterCharactersList(), state.currentCharacterId, forcedIds);
+  }
+  if (e.target.id === 'st-char-filter-ctx') {
+    const q = String(e.target.value || '').trim().toLowerCase();
+    $$('[data-st-c-item]').forEach((el) => { el.hidden = !!q && !String(el.dataset.stCItem || '').includes(q); });
+  }
+  if (e.target.id === 'st-world-filter-ctx') {
+    const q = String(e.target.value || '').trim().toLowerCase();
+    $$('[data-st-w-item]').forEach((el) => { el.hidden = !!q && !String(el.dataset.stWItem || '').includes(q); });
   }
 });
 
@@ -22170,7 +24123,7 @@ window.addEventListener('beforeunload', (e) => {
   if (state.editorSaveSnapshot || state.editorSaveInFlight.size || state.editorPendingByChapter.size
       || state.editorConflictSnapshot || state.editorSaveFailedSnapshot || state.editorEmptyBlocked) {
     e.preventDefault();
-    e.returnValue = '当前章节还有未保存内容';
+    e.returnValue = 'Chương hiện tại vẫn còn nội dung chưa lưu';
   }
 });
 
@@ -22208,10 +24161,10 @@ async function init() {
   });
   const topbarRight = $('#topbar-right');
   if (topbarRight) {
-    topbarRight.innerHTML = `<button class="btn small secondary" data-action="open-command-palette" title="打开命令面板（Ctrl/Cmd+K）">⌘ K</button>
-      <button class="btn small secondary" id="theme-toggle" data-action="toggle-theme" aria-label="切换主题"></button>
-      <button class="btn small trace-btn" id="trace-toggle" data-action="trace-toggle" title="开始记录：你接下来的每一次操作跑了哪些代码、花了多久、调了什么 AI">⌁ 追踪</button>
-      <button class="btn small danger" data-action="shutdown-server" title="关闭 Novel Studio 服务（关闭后本页面将失效）">关闭服务</button>`;
+    topbarRight.innerHTML = `<button class="btn small secondary" data-action="open-command-palette" title="Mở bảng lệnh nhanh (Ctrl/Cmd+K)">⌘ K</button>
+      <button class="btn small secondary" id="theme-toggle" data-action="toggle-theme" aria-label="Đổi giao diện Sáng / Tối"></button>
+      <button class="btn small trace-btn" id="trace-toggle" data-action="trace-toggle" title="Bắt đầu ghi nhật ký thao tác: theo dõi từng bước chạy và lượt gọi AI">⌁ Theo dõi</button>
+      <button class="btn small danger" data-action="shutdown-server" title="Tắt máy chủ Novel Studio (trang này sẽ ngắt kết nối)">Tắt máy chủ</button>`;
     applyTheme(document.documentElement.dataset.theme || 'light', { persist: false });
   }
   updateSidebarToggleIcon();

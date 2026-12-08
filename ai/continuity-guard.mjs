@@ -31,6 +31,8 @@
  * 纯函数、零依赖，可离线单测（含阴性对照）：`.p1-baseline/test-continuity-guard.mjs`。
  */
 
+import { checkNamUyenRules, isNamUyenWork } from './namuyen-guard.mjs';
+
 /** 检查项 id 清单（顺序即呈现顺序）。改这里要同步 `docs/continuity-guard.md` 与单测。 */
 export const GUARD_CHECKS = ['character_time_point', 'system_frequency', 'chapter_length', 'plotline_progress'];
 
@@ -66,7 +68,14 @@ export const SEVERITY_ORDER = { critical: 0, warning: 1, info: 2 };
  * 调用方负责先把 HTML 转成纯文本（`server.js` 的 `plainText` / 前端的 `stripHtml`）。
  */
 export function plainLen(text) {
-  return String(text ?? '').replace(/\s/g, '').length;
+  const s = String(text ?? '');
+  const trimmed = s.trim();
+  if (!trimmed) return 0;
+  // Tiếng Việt / Latin có khoảng trắng: đếm theo từ; văn bản CJK giữ nguyên đếm ký tự không khoảng trắng.
+  if (!/[\u4e00-\u9fff]/.test(trimmed) && /\s/.test(trimmed)) {
+    return trimmed.split(/\s+/).length;
+  }
+  return s.replace(/\s/g, '').length;
 }
 
 /** finding 的**稳定身份**：故意不含 message 与章节号（照 Novel-OS 的 Finding.key 设计）。
@@ -152,20 +161,27 @@ export function parseSystemMentionMax(styleText) {
   return Number.isFinite(hi) && hi > 0 ? hi : null;
 }
 
-/** 从作品风格文本里解析「单章 3000～5000 字（默认 4000）」的区间与默认值。 */
+/** 从作品风格文本里解析「单章 3000～5000 字（默认 4000）」或 tiếng Việt「2.000–2.500 chữ（mặc định 2250）」的区间与默认值。 */
 export function parseChapterLengthRange(styleText) {
   const t = String(styleText ?? '');
   const m = t.match(/单章[^\n。]{0,12}?(\d{3,5})\s*[～~\-—至到]\s*(\d{3,5})\s*字/);
-  if (!m) return null;
-  const min = Number(m[1]);
-  const max = Number(m[2]);
+  if (m) {
+    const min = Number(m[1]);
+    const max = Number(m[2]);
+    if (min > 0 && max > min) {
+      const d = t.match(/默认\s*(\d{3,5})/);
+      const def = d && Number(d[1]) > 0 ? Number(d[1]) : null;
+      return { min, max, default: def };
+    }
+  }
+  const vi = t.match(/(\d[\d.]{2,5})\s*[–—\-~tớiđến]+\s*(\d[\d.]{2,5})\s*(?:chữ|từ)/i);
+  if (!vi) return null;
+  const min = Number(vi[1].replace(/\./g, ''));
+  const max = Number(vi[2].replace(/\./g, ''));
   if (!(min > 0 && max > min)) return null;
-  // ⚠️ 不要把"字"写进默认值的模式里：真实文本是「单章 3000～5000 字（默认 4000）」——
-  //    括号紧跟在数字后面，没有"字"。第一版要求了"字"，于是 default 静默变成 null
-  //    （离线单测里正是这一条先报出来的）。
-  const d = t.match(/默认\s*(\d{3,5})/);
-  const def = d && Number(d[1]) > 0 ? Number(d[1]) : null;
-  return { min, max, default: def };
+  const dv = t.match(/mặc\s+định\s*(\d[\d.]{2,5})/i);
+  const def = dv ? Number(dv[1].replace(/\./g, '')) : null;
+  return { min, max, default: (Number.isFinite(def) && def > 0) ? def : null };
 }
 
 /**
@@ -416,6 +432,7 @@ export function runContinuityChecks({
   chapterTarget = 0, workDefault = 0, styleText = '',
   writtenPositions = [], currentPosition = null,
   thresholds = {}, exemptions = [], systemAliases = [],
+  work = null,
 } = {}) {
   const styleRange = parseChapterLengthRange(styleText);
   const systemMentionMax = Number(thresholds.systemMentionMax) > 0
@@ -425,16 +442,14 @@ export function runContinuityChecks({
     ? Number(thresholds.plotlineStallChapters)
     : DEFAULT_PLOTLINE_STALL_CHAPTERS;
 
-  // ⚠️ 三条「按本章判」的检查必须先确认**章真的存在**：调用方可以只给 work_id
-  // （例如前端在拿不到章号时刷新预检块），此时 chapter.id 为 null，检查会算出 `chapter:`
-  // 这种**空章号键**——豁免键对不上（点了「这是故意的」不管用），界面上还会多出看不懂的条目。
-  // 判据缺一半时**不猜**（与装配层同一条原则）：没有章就不判这三条，只留作品级的剧情线检查。
   const hasChapter = Number.isFinite(Number(chapter?.id)) && Number(chapter.id) > 0;
+  const namUyenMode = work ? isNamUyenWork(work) : false;
   const raw = [
     ...(hasChapter ? checkCharacterTimePoint({ chapter, characters }) : []),
-    ...(hasChapter ? checkSystemFrequency({ chapter, text, max: systemMentionMax, aliases: systemAliases }) : []),
+    ...((hasChapter && !namUyenMode) ? checkSystemFrequency({ chapter, text, max: systemMentionMax, aliases: systemAliases }) : []),
     ...(hasChapter ? checkChapterLength({ chapter, plainLength: plainLen(text), chapterTarget, workDefault, styleRange }) : []),
     ...checkPlotlineProgress({ plotlines, chapters, writtenPositions, currentPosition, stallThreshold }),
+    ...((hasChapter && namUyenMode) ? checkNamUyenRules({ chapter, text }) : []),
   ];
   const { kept, exempted } = partitionExempt(raw, exemptions);
   return {

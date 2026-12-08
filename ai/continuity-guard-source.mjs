@@ -80,6 +80,7 @@ export function gatherContinuityInput({ all, get }, { workId, chapterId = null, 
     workDefault: Number(work.default_chapter_words) || 0,
     styleText: String(work.style_positive || ''),
     text: body,
+    work,
     meta: {
       workId: Number(workId),
       workTitle: work.title,
@@ -110,6 +111,7 @@ export function computeContinuityGuard(deps, args = {}) {
     thresholds: args.thresholds || {},
     exemptions: args.exemptions || [],
     systemAliases: args.systemAliases || [],
+    work: input.work,
   });
   return { ok: true, result, input, meta: input.meta };
 }
